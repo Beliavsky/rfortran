@@ -77,3 +77,54 @@ impl Drop for Work {
         });
     }
 }
+
+fn statements(body: &[crate::ast::Stmt]) -> usize {
+    use crate::ast::Stmt;
+    body.iter().map(|s| 1 + match s {
+        Stmt::Function { body, .. } | Stmt::Subroutine { body, .. } | Stmt::Module { body, .. }
+        | Stmt::Block { body } | Stmt::Do { body, .. } | Stmt::DoWhile { body, .. } => statements(body),
+        Stmt::If { then_body, else_body, .. } => statements(then_body) + else_body.as_deref().map_or(0, statements),
+        Stmt::SelectCase { cases, default, .. } => {
+            cases.iter().map(|c| statements(&c.body)).sum::<usize>() + default.as_deref().map_or(0, statements)
+        }
+        _ => 0,
+    }).sum()
+}
+
+/// With RFORT_TIME_PASSES=1, the statement counts of the main program and of
+/// the largest procedures, before lowering to IR.
+pub(crate) fn report_program_sizes(program: &crate::ast::Program) {
+    use crate::ast::Stmt;
+    if !enabled() { return; }
+    let mut sizes = vec![];
+    fn walk(body: &[Stmt], prefix: &str, sizes: &mut Vec<(usize, String)>) {
+        for s in body {
+            match s {
+                Stmt::Function { name, body, .. } | Stmt::Subroutine { name, body, .. } => {
+                    sizes.push((statements(body), format!("{prefix}{name}")));
+                    walk(body, &format!("{prefix}{name}/"), sizes);
+                }
+                Stmt::Module { name, body, .. } => walk(body, &format!("{prefix}{name}/"), sizes),
+                _ => {}
+            }
+        }
+    }
+    walk(&program.body, "", &mut sizes);
+    let main: usize = program.body.iter()
+        .filter(|s| !matches!(s, Stmt::Function { .. } | Stmt::Subroutine { .. } | Stmt::Module { .. }))
+        .map(|s| statements(std::slice::from_ref(s))).sum();
+    let total: usize = sizes.iter().map(|s| s.0).sum::<usize>() + main;
+    eprintln!("[size] statements: main program {main}, {} procedures, {total} in all", sizes.len());
+    sizes.sort_by(|a, b| b.cmp(a));
+    for (n, name) in sizes.iter().take(15) { eprintln!("[size]   {n:>9} {name}"); }
+}
+
+/// With RFORT_TIME_PASSES=1, the largest IR functions by top-level statements.
+pub(crate) fn report_ir_sizes(module: &crate::ir::Module) {
+    if !enabled() { return; }
+    let mut sizes: Vec<(usize, &str)> = module.funcs.iter().map(|f| (f.body.len(), f.name.as_str())).collect();
+    let total: usize = sizes.iter().map(|s| s.0).sum();
+    eprintln!("[size] IR: {} functions, {total} top-level statements", sizes.len());
+    sizes.sort_by(|a, b| b.cmp(a));
+    for (n, name) in sizes.iter().take(15) { eprintln!("[size]   {n:>9} {name}"); }
+}

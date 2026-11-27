@@ -362,7 +362,9 @@ fn compile_to_object(
         .map_err(|e|source_diagnostics::report(e,&src,&tokens,input.to_str().unwrap_or("<unknown>"),Some(&prepared.origins)))?;
     let program = compile_profile::run("initialized", || initialized::instrument_with_origins(program, &src, input.file_name().and_then(|name| name.to_str()).unwrap_or("<unknown>"), &prepared.origins))?;
     let program = if args.nocheck { nocheck::strip(program) } else { program };
+    compile_profile::report_program_sizes(&program);
     let lowered = compile_profile::run("ir", || ir::lower_to_ir_with_debug(&program, args.debug_ir))?;
+    compile_profile::report_ir_sizes(&lowered.module);
     let has_program = lowered.has_program;
     if !args.quiet {
         if !lowered.defines_modules.is_empty() { eprintln!("Defines modules: {}", lowered.defines_modules.join(", ")); }
