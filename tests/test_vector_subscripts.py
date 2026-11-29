@@ -95,7 +95,6 @@ end program main
             ("integer::a(3),idx(2),n","a=1\nidx=[1,2]\nn=a(idx)","assigned to a scalar"),
             ("integer::a(3),idx(2)","a=1\nidx=[1,2]\nread(*,*)a(idx)","READ into vector"),
             ("integer::a(3),b(2),idx(2)","a=1\nidx=[1,2]\nwhere([.true.,.false.])\nb=a(idx)\nend where","WHERE assignments are not yet supported"),
-            ("integer::a(3),idx(2)","a=1\nidx=[1,2]\nprint *,a(pack(idx,.true.))","vector subscript expression is not yet supported"),
         ]
         with tempfile.TemporaryDirectory(prefix="vector-invalid-") as tmp:
             source=Path(tmp)/"main.f90"

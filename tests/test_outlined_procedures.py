@@ -255,6 +255,39 @@ end program main
 ELEMENTAL_CHARACTER_OUTPUT = ' 6006\n 6\n'
 
 
+MODULE_EXTENT = '''module m5
+implicit none
+type mdy
+  integer :: month, day, year
+end type
+type my
+  integer :: month, year
+end type
+type(mdy), allocatable :: g(:)
+contains
+elemental function to_my(x) result(y)
+type(mdy), intent(in) :: x
+type(my) :: y
+y%month = x%month
+y%year = x%year
+end function
+subroutine show()
+type(my) :: r(size(g))
+r = to_my(g)
+print *, r%month, r%year
+end subroutine
+end module m5
+program p
+use m5
+implicit none
+g = [mdy(1, 5, 2012), mdy(3, 6, 2013), mdy(7, 1, 2014)]
+call show()
+end program
+'''
+
+MODULE_EXTENT_OUTPUT = ' 1 3 7 2012 2013 2014\n'
+
+
 def decisions(source):
     with tempfile.TemporaryDirectory(prefix='outlined-') as tmp:
         path = Path(tmp) / 'main.f90'
@@ -293,6 +326,10 @@ class OutlinedProcedures(unittest.TestCase):
     def test_copied_character_dummy_passed_to_an_elemental_function(self):
         self.check(ELEMENTAL_CHARACTER, ELEMENTAL_CHARACTER_OUTPUT)
         self.assertEqual(decisions(ELEMENTAL_CHARACTER).get('pos'), 'outlined')
+
+    def test_automatic_derived_array_sized_by_a_module_allocatable(self):
+        # As the copied array dummies of an outlined procedure are.
+        self.check(MODULE_EXTENT, MODULE_EXTENT_OUTPUT)
 
 if __name__ == '__main__':
     unittest.main()

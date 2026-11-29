@@ -665,6 +665,15 @@ pub(crate) fn automatic_derived(mut program: Program) -> Result<Program> {
             _ => false,
         }
     }
+    fn inquiry(e: &Expr) -> bool {
+        match e {
+            Expr::Call(n, args) => matches!(n.to_ascii_lowercase().as_str(), "size" | "ubound" | "lbound") || args.iter().any(inquiry),
+            Expr::Index(_, args) => args.iter().any(inquiry),
+            Expr::Bin(_, a, b) => inquiry(a) || inquiry(b),
+            Expr::Un(_, a) => inquiry(a),
+            _ => false,
+        }
+    }
     fn lower(params: &[String], result: &str, body: &mut Vec<Stmt>, enumerations: &HashSet<String>) {
         let mut allocations = vec![];
         let mut required=params.iter().cloned().collect::<HashSet<_>>();
@@ -673,7 +682,9 @@ pub(crate) fn automatic_derived(mut program: Program) -> Result<Program> {
             // Enumeration storage is erased to INTEGER after nominal checks.
             // Let ordinary automatic-array lowering allocate it at that point.
             if enumerations.contains(type_name) {continue;}
-            if dims.is_empty() || !dims.iter().any(|d| uses(d, params))
+            // So is a bound that inquires about an array, which may be a
+            // module ALLOCATABLE, as the copied dummies of outlined procedures.
+            if dims.is_empty() || !dims.iter().any(|d| uses(d, params) || inquiry(d))
                 || names.iter().any(|n| params.contains(n) || n == result)
                 || attributes.iter().any(|a| matches!(a.as_str(), "allocatable" | "pointer" | "save") || a.starts_with("intent(")) {
                 continue;
