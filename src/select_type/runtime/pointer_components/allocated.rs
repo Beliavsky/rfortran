@@ -83,7 +83,8 @@ pub(in crate::select_type::runtime) fn valid_expr(n: &str, epoch: Expr, ds: &Dec
 
 pub(super) fn needed(body: &mut [Stmt]) -> bool {
     let vars=super::super::super::objects(body,&Objects::new());
-    vars.values().any(|v|!v.polymorphic && v.rank==0
+    // Only derived-type scalars are rewritten here.
+    vars.values().any(|v|!v.polymorphic && v.rank==0 && super::super::super::intrinsic::decode(&v.kind).is_none()
         && v.attrs.iter().any(|a|a=="allocatable"))
         || body.iter_mut().any(|s|children(s).into_iter().any(|b|needed(b)))
 }

@@ -96,6 +96,7 @@ fn statements(body: &[crate::ast::Stmt]) -> usize {
 pub(crate) fn report_program_sizes(program: &crate::ast::Program) {
     use crate::ast::Stmt;
     if !enabled() { return; }
+    report_inlines();
     let mut sizes = vec![];
     fn walk(body: &[Stmt], prefix: &str, sizes: &mut Vec<(usize, String)>) {
         for s in body {
@@ -127,4 +128,24 @@ pub(crate) fn report_ir_sizes(module: &crate::ir::Module) {
     eprintln!("[size] IR: {} functions, {total} top-level statements", sizes.len());
     sizes.sort_by(|a, b| b.cmp(a));
     for (n, name) in sizes.iter().take(15) { eprintln!("[size]   {n:>9} {name}"); }
+}
+
+thread_local! {
+    static INLINES: std::cell::RefCell<std::collections::HashMap<String, (usize, usize)>> = Default::default();
+}
+/// TEMPORARY: counts call-site copies of each specialized subroutine.
+pub(crate) fn count_inline(name: &str, body: &[crate::ast::Stmt]) {
+    if !enabled() { return; }
+    let n = statements(body);
+    INLINES.with(|m| { let mut m = m.borrow_mut(); let e = m.entry(name.to_string()).or_default(); e.0 += 1; e.1 = n; });
+}
+pub(crate) fn report_inlines() {
+    if !enabled() { return; }
+    INLINES.with(|m| {
+        let m = m.borrow();
+        let mut v: Vec<_> = m.iter().map(|(k, (c, n))| (c * n, *c, *n, k.clone())).collect();
+        v.sort_by(|a, b| b.cmp(a));
+        eprintln!("[inline] {} routines, {} copies", v.len(), v.iter().map(|x| x.1).sum::<usize>());
+        for (t, c, n, k) in v.iter().take(40) { eprintln!("[inline] {t:>9} = {c:>6} x {n:>5} {k}"); }
+    });
 }

@@ -1130,7 +1130,7 @@ impl Lower<'_> {
 }
 
 pub(super) fn resolve(mut program: Program, defs: &mut Definitions) -> Result<Program> {
-    pointer_components::prepare(&mut program, defs)?;
+    crate::compile_profile::run("select_type.runtime.pointer_components", || pointer_components::prepare(&mut program, defs))?;
     fn needed(body: &[Stmt]) -> bool {
         for s in body {
             if let Stmt::DummyIntent {name,intent} = s {
@@ -1167,8 +1167,8 @@ pub(super) fn resolve(mut program: Program, defs: &mut Definitions) -> Result<Pr
         false
     }
     let has_components=defs.has_polymorphic_components;
-    if !needed(&program.body) && !has_components {
-        pointer_components::allocated::finish(&mut program, defs)?;
+    if !crate::compile_profile::run("select_type.runtime.needed", || needed(&program.body)) && !has_components {
+        crate::compile_profile::run("select_type.runtime.finish", || pointer_components::allocated::finish(&mut program, defs))?;
         return Ok(program);
     }
     defs.validate(&program.body, &Objects::new())?;
@@ -1182,7 +1182,7 @@ pub(super) fn resolve(mut program: Program, defs: &mut Definitions) -> Result<Pr
         serial: 0,
     };
     let persistent = pointer_components::persistent::declarations(&program);
-    lower.scope(&mut program.body, &persistent, &mut vec![], false)?;
+    crate::compile_profile::run("select_type.runtime.scope", || lower.scope(&mut program.body, &persistent, &mut vec![], false))?;
     program.body.extend(lower.generated);
     fn restore(body: &mut [Stmt]) {
         for s in body {
@@ -1206,6 +1206,6 @@ pub(super) fn resolve(mut program: Program, defs: &mut Definitions) -> Result<Pr
         }
     }
     restore(&mut program.body);
-    pointer_components::allocated::finish(&mut program, defs)?;
+    crate::compile_profile::run("select_type.runtime.finish", || pointer_components::allocated::finish(&mut program, defs))?;
     Ok(program)
 }

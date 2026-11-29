@@ -31,7 +31,6 @@ program test_normal_random
    real(dp) :: m2, m4
    integer :: i
 
-   call random_seed()
 
    do i = 1, n
       x(i) = random_normal()

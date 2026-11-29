@@ -114,6 +114,7 @@ pub(crate) fn lower_program_body(
         let program = compile_profile::run("defining_functions::resolve", || defining_functions::resolve(program))?;
         let program = compile_profile::run("equivalence::resolve", || equivalence::resolve(program))?;
         let program = compile_profile::run("external_calls::resolve", || external_calls::resolve(program))?;
+        let program = compile_profile::run("outlined_procedures::resolve", || outlined_procedures::resolve(program));
         let program = compile_profile::run("derived::resolve", || derived::resolve(program))?;
         // After generic calls are resolved to their specifics, so that calls
         // through a generic name pass one-element temporaries too.

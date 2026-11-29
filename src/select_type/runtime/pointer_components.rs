@@ -625,15 +625,15 @@ pub(super) fn prepare(program: &mut Program, defs: &mut Definitions) -> Result<(
         m.values()
             .any(|v| v.polymorphic && v.attrs.iter().any(|a| a == "pointer"))
     });
-    if !owners && !allocated::needed(&mut program.body) {return Ok(());}
-    persistent::prepare(program, defs)?;
-    allocated::prepare(program, defs)?;
+    if !owners && !crate::compile_profile::run("select_type.pc.needed", || allocated::needed(&mut program.body)) {return Ok(());}
+    crate::compile_profile::run("select_type.pc.persistent", || persistent::prepare(program, defs))?;
+    crate::compile_profile::run("select_type.pc.allocated", || allocated::prepare(program, defs))?;
     if !owners {
         // Concrete allocated targets also work without a polymorphic pointer
         // component anywhere in the source group.
         return Ok(());
     }
-    calls::prepare(program, defs)?;
+    crate::compile_profile::run("select_type.pc.calls", || calls::prepare(program, defs))?;
     let mut persistent = persistent::declarations(program);
     persistent.extend(persistent::owners(program, defs)?);
     scope(

@@ -1617,9 +1617,10 @@ impl Lowerer {
     }
 }
 pub fn resolve(program: Program) -> Result<Program> {
-    let program = crate::allocation_options::resolve(resolve_types(program)?)?;
-    crate::simple::validate_calls(&program)?;
-    crate::deferred_character_components::resolve(program)
+    let program = crate::compile_profile::run("derived.resolve_types", || resolve_types(program))?;
+    let program = crate::compile_profile::run("derived.allocation_options", || crate::allocation_options::resolve(program))?;
+    crate::compile_profile::run("derived.validate_calls", || crate::simple::validate_calls(&program))?;
+    crate::compile_profile::run("derived.deferred_character_components", || crate::deferred_character_components::resolve(program))
 }
 /// The object of a type-bound call is passed as the first actual argument,
 /// so PASS(arg) must name the first dummy argument of the procedure.
@@ -1660,52 +1661,52 @@ fn resolve_types(mut program: Program) -> Result<Program> {
     crate::enumerations::validate_definitions(&program)?;
     crate::conditionals::validate_source(&program)?;
     crate::parameters::resolve_intrinsic_modules(&mut program)?;
-    program = crate::block_scopes::resolve(program)?;
+    program = crate::compile_profile::run("derived.crate::block_scopes::resolve", || crate::block_scopes::resolve(program))?;
     crate::parameters::fold_kind_inquiries(&mut program);
     crate::imports::validate(&program)?;
-    program=crate::modules::associate(program)?;
-    program=crate::proc_components::resolve(program)?;
+    program = crate::compile_profile::run("derived.crate::modules::associate", || crate::modules::associate(program))?;
+    program = crate::compile_profile::run("derived.crate::proc_components::resolve", || crate::proc_components::resolve(program))?;
     crate::component_access::validate(&mut program)?;
-    program=crate::abstract_types::resolve(program)?;
-    program=crate::assumed_rank::resolve(program)?;
-    program=crate::finalization::resolve(program)?;
-    program=crate::select_type::resolve(program)?;
-    program=crate::multiple_subscripts::resolve(program)?;
-    program=crate::concurrent_reduce::resolve(program)?;
+    program = crate::compile_profile::run("derived.crate::abstract_types::resolve", || crate::abstract_types::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::assumed_rank::resolve", || crate::assumed_rank::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::finalization::resolve", || crate::finalization::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::select_type::resolve", || crate::select_type::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::multiple_subscripts::resolve", || crate::multiple_subscripts::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::concurrent_reduce::resolve", || crate::concurrent_reduce::resolve(program))?;
     crate::simple::validate(&program)?;
-    program = crate::extensions::resolve(program)?;
-    program = crate::defined_io::resolve(program)?;
-    program=crate::referenced_types::resolve(program)?;
-    program=crate::abstract_types::finish(program)?;
-    program = crate::procedure_arguments::resolve(program)?;
-    program = crate::heap::automatic_derived(program)?;
+    program = crate::compile_profile::run("derived.crate::extensions::resolve", || crate::extensions::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::defined_io::resolve", || crate::defined_io::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::referenced_types::resolve", || crate::referenced_types::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::abstract_types::finish", || crate::abstract_types::finish(program))?;
+    program = crate::compile_profile::run("derived.crate::procedure_arguments::resolve", || crate::procedure_arguments::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::heap::automatic_derived", || crate::heap::automatic_derived(program))?;
     crate::imports::validate(&program)?;
     crate::imports::clear_declarations(&mut program.body);
     crate::referenced_types::clear_provenance(&mut program.body);
-    program=crate::tokenize::prepare(program)?;
-    program = crate::extensions::resolve_constructors(program)?;
-    program = crate::named_arguments::resolve(program, false)?;
-    program=crate::enumerations::prepare(program)?;
+    program = crate::compile_profile::run("derived.crate::tokenize::prepare", || crate::tokenize::prepare(program))?;
+    program = crate::compile_profile::run("derived.crate::extensions::resolve_constructors", || crate::extensions::resolve_constructors(program))?;
+    program = crate::compile_profile::run("derived.crate::named_arguments::resolve", || crate::named_arguments::resolve(program, false))?;
+    program = crate::compile_profile::run("derived.crate::enumerations::prepare", || crate::enumerations::prepare(program))?;
     if crate::conditionals::contains(&program) {
         crate::operators::validate_conditionals(&program)?;
-        program=crate::parameters::resolve_constants(program)?;
+        program = crate::compile_profile::run("derived.crate::parameters::resolve_constants", || crate::parameters::resolve_constants(program))?;
     }
-    program = crate::operators::resolve(program)?;
-    program = crate::enumerations::lower(program)?;
+    program = crate::compile_profile::run("derived.crate::operators::resolve", || crate::operators::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::enumerations::lower", || crate::enumerations::lower(program))?;
     // Enum scalar dummies/results retain nominal identity through dispatch and
     // become supported INTEGER storage before ELEMENTAL storage validation.
     crate::elemental::validate_program(&program)?;
     if crate::conditionals::contains(&program) {program=crate::heap::automatic_locals(program)?;}
-    program = crate::conditionals::resolve(program)?;
-    program = crate::named_arguments::resolve(program, true)?;
-    program = crate::intrinsic_rewrites::resolve(program)?;
-    program = crate::matmul_runtime::resolve(program)?;
-    program = crate::allocatable_scalars::resolve(program)?;
-    program = crate::complex::resolve(program)?;
+    program = crate::compile_profile::run("derived.crate::conditionals::resolve", || crate::conditionals::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::named_arguments::resolve", || crate::named_arguments::resolve(program, true))?;
+    program = crate::compile_profile::run("derived.crate::intrinsic_rewrites::resolve", || crate::intrinsic_rewrites::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::matmul_runtime::resolve", || crate::matmul_runtime::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::allocatable_scalars::resolve", || crate::allocatable_scalars::resolve(program))?;
+    program = crate::compile_profile::run("derived.crate::complex::resolve", || crate::complex::resolve(program))?;
     // COMPLEX lowering introduces record-backed automatic arrays after the
     // earlier automatic-derived pass. Give these the same runtime descriptors.
-    program = crate::heap::automatic_derived(program)?;
-    program = crate::derived_arrays::resolve(program)?;
+    program = crate::compile_profile::run("derived.crate::heap::automatic_derived", || crate::heap::automatic_derived(program))?;
+    program = crate::compile_profile::run("derived.crate::derived_arrays::resolve", || crate::derived_arrays::resolve(program))?;
     let mut lower = Lowerer {
         types: HashMap::new(),
         procedures: HashMap::new(),
@@ -1765,7 +1766,7 @@ fn resolve_types(mut program: Program) -> Result<Program> {
         }
     }
     let globals = lower.globals.clone();
-    lower.body(&mut program.body, &globals, &[])?;
+    crate::compile_profile::run("derived.lower_body", || lower.body(&mut program.body, &globals, &[]))?;
     crate::complex::hoist(&mut program.body);
     Ok(program)
 }

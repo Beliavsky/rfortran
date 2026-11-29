@@ -138,6 +138,8 @@ pub(crate) struct Lower {
     pure_functions: HashMap<String, bool>,
     defer_calls: bool,
     allocation_helpers: Vec<Stmt>,
+    /// Fingerprints of the bodies left by the previous `finish`.
+    finished: std::collections::HashSet<u64>,
 }
 impl Lower {
     pub(crate) fn fixed_items(e:&Expr,symbols:&Symbols)->Result<(TypeSpec,Vec<Expr>)> {
@@ -148,7 +150,19 @@ impl Lower {
     pub(crate) fn finish(&mut self, mut p: Program) -> Result<Program> {
         self.defer_calls=false;
         self.body(&mut p.body,&Symbols::new())?;
+        let mut finished = std::collections::HashSet::new();
+        crate::array_calls::fingerprint(&mut p.body, Some(&mut finished));
+        self.finished = finished;
         Ok(p)
+    }
+    /// A nested body unchanged since the previous `finish` has no calls
+    /// left to bind; revisiting it would only rebuild its scope.
+    fn nested(&mut self, body: &mut Vec<Stmt>, symbols: &Symbols) -> Result<()> {
+        if self.active.is_empty() && !self.finished.is_empty()
+            && self.finished.contains(&crate::array_calls::fingerprint(body, None)) {
+            return Ok(());
+        }
+        self.body(body, symbols)
     }
     fn view(&self, e: &Expr, symbols: &Symbols) -> Result<Value> {
         if let Some(kind)=crate::empty_constructors::kind(e)? {return Ok(Value { active:None,kind,items:Some(vec![])});}
@@ -1534,9 +1548,9 @@ impl Lower {
                         else_body,
                     } => {
                         self.expression(cond, &mut symbols, &mut prefix)?;
-                        self.body(then_body, &symbols)?;
+                        self.nested(then_body, &symbols)?;
                         if let Some(body) = else_body {
-                            self.body(body, &symbols)?;
+                            self.nested(body, &symbols)?;
                         }
                     }
                     Stmt::Do {
@@ -1544,11 +1558,11 @@ impl Lower {
                     } => {
                         self.expression(start, &mut symbols, &mut prefix)?;
                         self.expression(end, &mut symbols, &mut prefix)?;
-                        self.body(body, &symbols)?;
+                        self.nested(body, &symbols)?;
                     }
                     Stmt::DoWhile { cond, body } => {
                         self.expression(cond, &mut symbols, &mut prefix)?;
-                        self.body(body, &symbols)?;
+                        self.nested(body, &symbols)?;
                         if !prefix.is_empty() {
                             let owns_heap=prefix.iter().any(|s|matches!(s,Stmt::CallSub{name,..} if name=="@heap_bind"));
                             // Result descriptors belong to one evaluation of
@@ -1573,7 +1587,7 @@ impl Lower {
                     Stmt::Module { body, .. }
                     | Stmt::Function { body, .. }
                     | Stmt::Subroutine { body, .. }
-                    | Stmt::Block { body } => self.body(body, &symbols)?,
+                    | Stmt::Block { body } => self.nested(body, &symbols)?,
                     Stmt::SelectCase {
                         expr,
                         cases,
@@ -1581,10 +1595,10 @@ impl Lower {
                     } => {
                         self.expression(expr, &mut symbols, &mut prefix)?;
                         for c in cases {
-                            self.body(&mut c.body, &symbols)?;
+                            self.nested(&mut c.body, &symbols)?;
                         }
                         if let Some(body) = default {
-                            self.body(body, &symbols)?;
+                            self.nested(body, &symbols)?;
                         }
                     }
                     _ => {}
@@ -1822,6 +1836,7 @@ pub(crate) fn prepare(mut p: Program) -> Result<(Program, Lower)> {
         pure_functions: HashMap::new(),
         defer_calls: true,
         allocation_helpers: vec![],
+        finished: Default::default(),
     };
     fn pure_functions(body: &[Stmt], known: &mut HashMap<String,bool>) {
         for s in body {match s {

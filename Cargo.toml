@@ -54,3 +54,15 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Quicker optimized builds for day-to-day work, in target/fastrelease:
+#   cargo build --profile fastrelease
+# Parallel code generation and incremental rebuilds replace the single-unit
+# whole-program LTO of the release build.
+[profile.fastrelease]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

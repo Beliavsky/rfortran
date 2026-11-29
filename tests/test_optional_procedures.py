@@ -167,6 +167,12 @@ end program main
             ("print *,f()", "integer function f(x)\ninteger,optional,intent(in)::x\nf=x\nend function f", "absent OPTIONAL"),
             ("print *,f(1)", "integer function f(x,y)\ninteger,intent(in)::x\ninteger,optional,intent(in)::y\nf=0\nif(present(x)) f=1\nend function f", "OPTIONAL dummy"),
             ("print *,f()", "integer function f(x)\ninteger,optional,intent(in)::x\nf=g(x)\nend function f\ninteger function g(x)\ninteger,intent(in)::x\ng=x\nend function g", "absent OPTIONAL"),
+            # The default and the option swapped, as in set_optional(x_,x,"@"):
+            # the absent x reaches a dummy that is not OPTIONAL.
+            ("call s()", "subroutine s(x)\ncharacter(*),optional,intent(in)::x\ncharacter(1)::y\ncall pick(y,x,'@')\nprint *,y\nend subroutine s\n"
+             "subroutine pick(y,default,option)\ncharacter(*),intent(out)::y\ncharacter(*),intent(in)::default\ncharacter(*),intent(in),optional::option\n"
+             "if (present(option)) then\ny=option\nelse\ny=default\nend if\nend subroutine pick",
+             "absent OPTIONAL argument `x` is passed to `default` of `pick`, which is not OPTIONAL"),
         ]
         with tempfile.TemporaryDirectory(prefix="optional-errors-") as tmp:
             source=Path(tmp)/"main.f90"

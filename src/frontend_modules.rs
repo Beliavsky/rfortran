@@ -146,6 +146,7 @@ mod allocatable_warnings;
 mod target_warnings;
 mod associate_warnings;
 mod concurrent_warnings;
+mod outlined_procedures;
 mod saved_storage;
 mod suffix_warnings;
 mod leak_warnings;

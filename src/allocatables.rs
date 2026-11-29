@@ -2233,6 +2233,88 @@ mod tests {
 /// shape of its value. An array-valued function reference inside that value,
 /// as in `y = 2 * f(x) / x`, is first assigned to an ALLOCATABLE temporary of
 /// the same rank, whose shape the reallocation then uses.
+/// A PACK reference used as a vector subscript, as in `x(pack(i, i > 0), :)`,
+/// has an extent known only at run time; assign it to an ALLOCATABLE INTEGER
+/// temporary before the statement, where automatic allocation sizes it.
+pub(crate) fn hoist_pack_subscripts(mut program: Program) -> Result<Program> {
+    fn hoist(e: &mut Expr, subscript: bool, arrays: &HashSet<String>, serial: &mut usize, out: &mut Vec<(String, Expr)>) {
+        match e {
+            Expr::Call(n, args) if n == "pack" && subscript && !arrays.contains("pack") => {
+                for a in args.iter_mut() { hoist(a, false, arrays, serial, out); }
+                *serial += 1;
+                let temp = format!("@pack_subscript_{serial}");
+                let value = std::mem::replace(e, Expr::Ident(temp.clone()));
+                out.push((temp, value));
+            }
+            Expr::Call(n, args) | Expr::Index(n, args) => {
+                let array = arrays.contains(n.as_str());
+                for a in args { hoist(a, array, arrays, serial, out); }
+            }
+            Expr::Bin(_, a, b) => {
+                hoist(a, false, arrays, serial, out);
+                hoist(b, false, arrays, serial, out);
+            }
+            Expr::Un(_, a) => hoist(a, false, arrays, serial, out),
+            _ => {}
+        }
+    }
+    fn walk(statements: &mut Vec<Stmt>, arrays: &HashSet<String>, serial: &mut usize, declarations: &mut Vec<Stmt>) {
+        let mut out = vec![];
+        for mut s in std::mem::take(statements) {
+            let mut hoisted = vec![];
+            match &mut s {
+                Stmt::Assign { value, .. } | Stmt::Return(Some(value)) => hoist(value, false, arrays, serial, &mut hoisted),
+                Stmt::AssignIndex { name, indices, value } => {
+                    let array = arrays.contains(name.as_str());
+                    for i in indices { hoist(i, array, arrays, serial, &mut hoisted); }
+                    hoist(value, false, arrays, serial, &mut hoisted);
+                }
+                Stmt::CallSub { args: items, .. } | Stmt::Print { items } => {
+                    for a in items { hoist(a, false, arrays, serial, &mut hoisted); }
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    walk(then_body, arrays, serial, declarations);
+                    if let Some(b) = else_body { walk(b, arrays, serial, declarations); }
+                }
+                Stmt::Do { body, .. } | Stmt::DoWhile { body, .. } => walk(body, arrays, serial, declarations),
+                Stmt::SelectCase { cases, default, .. } => {
+                    for c in cases { walk(&mut c.body, arrays, serial, declarations); }
+                    if let Some(b) = default { walk(b, arrays, serial, declarations); }
+                }
+                _ => {}
+            }
+            for (temp, value) in hoisted {
+                declarations.push(Stmt::DummyIntent { name: temp.clone(), intent: "allocatable".into() });
+                declarations.push(Stmt::ArrayDecl { kind: TypeSpec::Integer(None), name: temp.clone(), dims: vec![Expr::Ident("@deferred_extent".into())] });
+                out.push(Stmt::Assign { name: temp, value });
+            }
+            out.push(s);
+        }
+        *statements = out;
+    }
+    fn body(statements: &mut Vec<Stmt>, inherited: &HashSet<String>, serial: &mut usize) {
+        let mut arrays = inherited.clone();
+        for s in statements.iter() {
+            match s {
+                Stmt::ArrayDecl { name, .. } => { arrays.insert(name.clone()); }
+                Stmt::DerivedDecl { names, dims, .. } if !dims.is_empty() => arrays.extend(names.iter().cloned()),
+                _ => {}
+            }
+        }
+        let mut declarations = vec![];
+        walk(statements, &arrays, serial, &mut declarations);
+        statements.splice(0..0, declarations);
+        for s in statements.iter_mut() {
+            if let Stmt::Function { body: inner, .. } | Stmt::Subroutine { body: inner, .. } | Stmt::Module { body: inner, .. } = s {
+                body(inner, &arrays, serial);
+            }
+        }
+    }
+    let mut serial = 0;
+    body(&mut program.body, &HashSet::new(), &mut serial);
+    Ok(program)
+}
+
 pub(crate) fn hoist_array_results(mut program: Program) -> Result<Program> {
     type Results = HashMap<String, (TypeSpec, usize)>;
     fn results(body: &[Stmt], out: &mut Results) {

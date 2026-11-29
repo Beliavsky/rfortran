@@ -533,7 +533,138 @@ fn local_names(body: &[Stmt]) -> Vec<String> {
 /// Lower the deferred-length CHARACTER arrays of a program unit and of the
 /// units it contains. An error carries the source offset of the definition
 /// whose length differs.
+/// Whether a statement list, at any depth, holds a statement for which `f` holds.
+fn any(body: &[Stmt], f: &dyn Fn(&Stmt) -> bool) -> bool {
+    body.iter().any(|s| f(s) || match s {
+        Stmt::If { then_body, else_body, .. } => any(then_body, f) || else_body.as_ref().is_some_and(|b| any(b, f)),
+        Stmt::Do { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Block { body } => any(body, f),
+        Stmt::SelectCase { cases, default, .. } => cases.iter().any(|c| any(&c.body, f)) || default.as_ref().is_some_and(|b| any(b, f)),
+        _ => false,
+    })
+}
+
+/// The name of the variable holding the length, evaluated on entry, of a
+/// local ALLOCATABLE CHARACTER array declared with a length expression.
+fn entry_length(name: &str) -> String {
+    format!("@entry_length${name}")
+}
+
+/// A local ALLOCATABLE array declared `character(len=e)`, where `e` is not
+/// constant, as `character(len=len(text)) :: lines(:)`, is stored as a
+/// deferred-length array whose ALLOCATE gives the length `e` had on entry.
+/// Arrays assigned as a whole, whose length would then follow the value,
+/// keep their declaration.
+fn expression_lengths(body: &mut Vec<Stmt>, params: &[String], procedure: bool) {
+    for s in body.iter_mut() {
+        match s {
+            Stmt::Module { body, .. } => expression_lengths(body, &[], false),
+            // A function result keeps its declared length.
+            Stmt::Function { name, body, params, .. } => {
+                let mut kept = params.clone();
+                kept.push(name.clone());
+                if let Some(Stmt::Return(Some(Expr::Ident(result)))) = body.last() {
+                    kept.push(result.clone());
+                }
+                expression_lengths(body, &kept, true);
+            }
+            Stmt::Subroutine { body, params, .. } => {
+                let params = params.clone();
+                expression_lengths(body, &params, true);
+            }
+            _ => {}
+        }
+    }
+    if !procedure {
+        return;
+    }
+    let attribute = |body: &[Stmt], name: &str, a: &str| body.iter().any(|s| matches!(s, Stmt::DummyIntent { name: n, intent } if n == name && intent == a));
+    let arrays: Vec<(String, Expr)> = body.iter().filter_map(|s| match s {
+        Stmt::ArrayDecl { kind: TypeSpec::CharacterLength(length), name, dims }
+            if !crate::substrings::deferred(&TypeSpec::CharacterLength(length.clone()))
+                && crate::parameters::integer_constant(length).is_err()
+                && !params.contains(name)
+                && dims.iter().all(|d| matches!(d, Expr::Ident(n) if n == "@deferred_extent"))
+                && attribute(body, name, "allocatable")
+                && !attribute(body, name, "save") && !attribute(body, name, "pointer") && !attribute(body, name, "target") =>
+            Some((name.clone(), (**length).clone())),
+        _ => None,
+    }).filter(|(name, _)| {
+        let name = name.as_str();
+        // Assignment and MOVE_ALLOC would give the array another length,
+        // and ALLOCATE with STAT= or SOURCE= keeps its own form.
+        !any(body, &|s| match s {
+            Stmt::Assign { name: n, .. } => n == name,
+            Stmt::CallSub { name: c, args } if c == "move_alloc" => args.iter().any(|a| matches!(a, Expr::Ident(n) if n == name)),
+            Stmt::CallSub { name: c, args } if c == "@allocate" => {
+                args.iter().any(|a| matches!(a, Expr::Call(n, _) if n == name))
+                    && args.iter().any(|a| matches!(a, Expr::Call(n, _) if n.starts_with("@keyword:")))
+            }
+            Stmt::CallSub { name: c, args } if c.starts_with("@allocate") && c != "@allocate" => {
+                args.iter().any(|a| matches!(a, Expr::Call(n, _) | Expr::Ident(n) if n == name))
+            }
+            _ => false,
+        })
+    }).collect();
+    if arrays.is_empty() {
+        return;
+    }
+    let names: Vec<&String> = arrays.iter().map(|(n, _)| n).collect();
+    for s in body.iter_mut() {
+        if let Stmt::ArrayDecl { kind, name, .. } = s {
+            if names.contains(&&*name) {
+                *kind = crate::ast::character_length(Expr::Ident("@deferred_character".into()));
+            }
+        }
+    }
+    fn split(body: &mut Vec<Stmt>, names: &[&String]) {
+        let mut out = vec![];
+        for mut s in std::mem::take(body) {
+            match &mut s {
+                Stmt::CallSub { name, args } if name == "@allocate" => {
+                    let (typed, rest): (Vec<Expr>, Vec<Expr>) = std::mem::take(args).into_iter()
+                        .partition(|a| matches!(a, Expr::Call(n, _) if names.contains(&n)));
+                    for a in typed {
+                        let Expr::Call(n, _) = &a else { unreachable!() };
+                        out.push(Stmt::CallSub {
+                            name: crate::substrings::ALLOCATE_CHARACTER.into(),
+                            args: vec![Expr::Ident(entry_length(n)), a.clone()],
+                        });
+                    }
+                    if rest.is_empty() { continue; }
+                    *args = rest;
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    split(then_body, names);
+                    if let Some(b) = else_body { split(b, names); }
+                }
+                Stmt::Do { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Block { body } => split(body, names),
+                Stmt::SelectCase { cases, default, .. } => {
+                    for c in cases { split(&mut c.body, names); }
+                    if let Some(b) = default { split(b, names); }
+                }
+                _ => {}
+            }
+            out.push(s);
+        }
+        *body = out;
+    }
+    split(body, &names);
+    let first = body.iter().position(|s| !matches!(s, Stmt::SourceLocation(_) | Stmt::VarDecl { .. } | Stmt::ArrayDecl { .. }
+        | Stmt::InitializedDecl { .. } | Stmt::DummyIntent { .. } | Stmt::Implicit(_) | Stmt::Use { .. } | Stmt::DerivedDecl { .. }
+        | Stmt::DerivedType { .. } | Stmt::Accessibility { .. } | Stmt::GenericInterface { .. } | Stmt::OperatorInterface { .. }))
+        .unwrap_or(body.len());
+    let mut entry = vec![];
+    for (name, length) in &arrays {
+        entry.push(Stmt::VarDecl { kind: TypeSpec::Integer(None), names: vec![entry_length(name)] });
+        entry.push(Stmt::Assign { name: entry_length(name), value: Expr::Call("max".into(), vec![Expr::IntLit("0".into()), length.clone()]) });
+    }
+    // Declarations first, then the assignments, before the first executable statement.
+    let (declarations, assignments): (Vec<Stmt>, Vec<Stmt>) = entry.into_iter().partition(|s| matches!(s, Stmt::VarDecl { .. }));
+    body.splice(first..first, declarations.into_iter().chain(assignments));
+}
+
 pub(crate) fn resolve(body: &mut Vec<Stmt>) -> Result<(), (String, Option<usize>)> {
+    expression_lengths(body, &[], true);
     results(body)?;
     let modules: Modules = body.iter().filter_map(|s| match s {
         Stmt::Module { name, body } => Some((name.clone(), body.iter().filter_map(|s| match s {

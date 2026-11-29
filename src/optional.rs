@@ -119,6 +119,9 @@ impl Specializer {
                 actuals.push(actual);
             } else {
                 if !callee_optional.contains(param) {
+                    if let Some(Expr::Ident(actual)) = args.get(i).filter(|e| matches!(e, Expr::Ident(n) if absent.contains(n))) {
+                        bail!("absent OPTIONAL argument `{actual}` is passed to `{param}` of `{name}`, which is not OPTIONAL");
+                    }
                     bail!("missing required argument `{param}` of `{name}`");
                 }
                 missing.insert(param.clone());

@@ -1780,6 +1780,41 @@ fn shadow_declarations(body:&[Stmt],shapes:&mut Shapes) {
     crate::allocatables::metadata(body,shapes);
 }
 
+thread_local! {
+    /// Fingerprints of the bodies left by the previous expansion round.
+    static EXPANDED: std::cell::RefCell<HashSet<u64>> = Default::default();
+}
+/// A hash of a body's statements, nested bodies included. With `record`,
+/// the fingerprint of every nested body is collected too.
+pub(crate) fn fingerprint(body: &mut [Stmt], mut record: Option<&mut HashSet<u64>>) -> u64 {
+    use std::hash::Hasher;
+    struct Sink(std::collections::hash_map::DefaultHasher);
+    impl std::fmt::Write for Sink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result { self.0.write(s.as_bytes()); Ok(()) }
+    }
+    let mut sink = Sink(Default::default());
+    for s in body.iter_mut() {
+        // Hash nested bodies separately, so each is formatted once.
+        let mut nested: Vec<Vec<Stmt>> = crate::procedure_arguments::children(s).into_iter().map(std::mem::take).collect();
+        let _ = std::fmt::Write::write_fmt(&mut sink, format_args!("{s:?}"));
+        for b in &mut nested { sink.0.write_u64(fingerprint(b, record.as_deref_mut())); }
+        for (slot, b) in crate::procedure_arguments::children(s).into_iter().zip(nested) { *slot = b; }
+    }
+    let f = sink.0.finish();
+    if let Some(r) = record { r.insert(f); }
+    f
+}
+/// Remember the bodies of `p` as expanded, for the next round to skip.
+fn record_expanded(body: &mut [Stmt]) {
+    let mut set = HashSet::new();
+    fingerprint(body, Some(&mut set));
+    EXPANDED.with(|e| *e.borrow_mut() = set);
+}
+/// A nested body unchanged since the previous round has nothing new to
+/// expand: rebuilding its scope and revisiting it would only repeat work.
+fn already_expanded(body: &mut [Stmt], active: &[String]) -> bool {
+    active.is_empty() && EXPANDED.with(|e| { let e = e.borrow(); !e.is_empty() && e.contains(&fingerprint(body, None)) })
+}
 fn expand(
     body: &mut Vec<Stmt>,
     inherited: &Shapes,
@@ -1866,7 +1901,7 @@ fn expand(
         }
         if let Stmt::CallSub { name, args } = s {
             if let Some(r) = routines.get(name) {
-                let _work=crate::compile_profile::Work::new("array_calls.inline");
+                let _work=crate::compile_profile::Work::new("array_calls.inline"); crate::compile_profile::count_inline(name, &r.body);
 
                 if r.elemental { crate::elemental::validate_subroutine(name, &r.params, &r.body)?; }
                 if active.contains(name) {
@@ -2718,28 +2753,18 @@ fn expand(
             }
         }
         match s {
-            Stmt::Module { body, .. }
-            | Stmt::Function { body, .. }
-            | Stmt::Subroutine { body, .. }
-            | Stmt::Block { body }
-            | Stmt::Do { body, .. }
-            | Stmt::DoWhile { body, .. } => expand(body, &shapes, routines, procedures, functions, function_lower, active, serial)?,
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                expand(then_body, &shapes, routines, procedures, functions, function_lower, active, serial)?;
-                if let Some(b) = else_body {
-                    expand(b, &shapes, routines, procedures, functions, function_lower, active, serial)?;
-                }
-            }
-            Stmt::SelectCase { cases, default, .. } => {
-                for case in cases {
-                    expand(&mut case.body, &shapes, routines, procedures, functions, function_lower, active, serial)?;
-                }
-                if let Some(body) = default {
-                    expand(body, &shapes, routines, procedures, functions, function_lower, active, serial)?;
+            Stmt::Module { .. }
+            | Stmt::Function { .. }
+            | Stmt::Subroutine { .. }
+            | Stmt::Block { .. }
+            | Stmt::Do { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::If { .. }
+            | Stmt::SelectCase { .. } => {
+                for b in crate::procedure_arguments::children(s) {
+                    if !already_expanded(b, active) {
+                        expand(b, &shapes, routines, procedures, functions, function_lower, active, serial)?;
+                    }
                 }
             }
             _ => {}
@@ -2774,6 +2799,7 @@ fn fold_logical(e: &mut Expr) {
 }
 
 pub fn resolve(mut p: Program) -> Result<Program> {
+    p = crate::compile_profile::run("crate::allocatables::hoist_pack_subscripts", || crate::allocatables::hoist_pack_subscripts(p))?;
     p = crate::compile_profile::run("crate::allocatables::hoist_array_results", || crate::allocatables::hoist_array_results(p))?;
     p = crate::compile_profile::run("crate::input_items::prepare", || crate::input_items::prepare(p))?;
     p = crate::compile_profile::run("crate::modules::capture", || crate::modules::capture(p))?;
@@ -2827,16 +2853,20 @@ pub fn resolve(mut p: Program) -> Result<Program> {
     collect(&mut p.body, &mut routines);
     let procedures=std::sync::Arc::new(routines.iter().map(|(n,r)| (n.clone(),r.params.iter().map(|p|crate::c_interop::association_intent(&r.body,p)).collect())).collect());
     let mut call_serial=0;
+    EXPANDED.with(|e| e.borrow_mut().clear());
     crate::compile_profile::run("array_calls::expand", || expand(&mut p.body, &Shapes::new(), &routines, &procedures, &functions, &function_lower, &mut vec![], &mut call_serial))?;
+    record_expanded(&mut p.body);
     // Expanding a descriptor-backed function can expose further function calls
     // in its helper body. Alternate the two passes until those calls are bound.
     for pass in 0..128 {
         p=crate::compile_profile::run("character_elementals::finish", || function_lower.finish(p))?;
         p = crate::compile_profile::run("crate::constructors::prepare_arguments", || crate::constructors::prepare_arguments(p))?;
         crate::compile_profile::run("array_calls::expand", || expand(&mut p.body, &Shapes::new(), &routines, &procedures, &functions, &function_lower, &mut vec![], &mut call_serial))?;
+        record_expanded(&mut p.body);
         if !function_lower.contains_calls(&p.body) {break;}
         if pass==127 {bail!("array/function call specialization did not converge after 128 passes");}
     }
+    EXPANDED.with(|e| e.borrow_mut().clear());
     // Writable assumed-length CHARACTER dummies have concrete storage only
     // after call-site specialization. Capture their internal output lists now.
     p = crate::compile_profile::run("crate::output::prepare_formatted", || crate::output::prepare_formatted(p))?;

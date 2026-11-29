@@ -1,0 +1,298 @@
+"""Module subroutines with assumed-shape array or CHARACTER dummies are
+compiled once, out of line: the subroutine copied into each call site only
+copies those dummies into module storage, calls the out-of-line body and
+copies back what the body may define. OPTIONAL, ALLOCATABLE, TARGET and
+INTENT(OUT) dummies, OPTIONAL dummies passed on, and recursion through a
+generic name, which is not outlined, must behave as before.
+
+Run after cargo build --release: python tests/test_outlined_procedures.py
+Set RFORT_TEST_COMPILER to check another compiler build.
+"""
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import test_deallocate
+from test_record_read import COMPILER
+
+OPTIONAL_ARGUMENTS = '''module m
+implicit none
+type :: q
+  character(len=4) :: sym
+  real :: strike
+end type
+contains
+subroutine write_format(fmt, outu)
+character(len=*), intent(in), optional :: fmt
+integer, intent(in) :: outu
+if (present(fmt)) then
+  write (outu, "(a)") "fmt=" // fmt
+else
+  write (outu, "(a)") "no fmt"
+end if
+end subroutine
+logical function default(x, opt)
+logical, intent(in) :: x
+logical, intent(in), optional :: opt
+default = x
+if (present(opt)) default = opt
+end function
+subroutine summary(xx, title, flags, out, grown, label, verbose)
+type(q), intent(in) :: xx(:)
+character(len=*), intent(in), optional :: title
+integer, intent(in), optional :: flags(:)
+real, intent(out), allocatable, optional :: out(:)
+integer, intent(in out), allocatable :: grown(:)
+character(len=*), intent(in), optional :: label
+logical, intent(in), optional :: verbose
+integer :: i
+call write_format(title, 6)
+call write_format(outu=6, fmt=label)
+if (present(flags)) print *, "flags", sum(flags), size(flags)
+if (default(.false., verbose)) print *, "verbose"
+do i = 1, size(xx)
+  print *, xx(i)%sym, xx(i)%strike
+end do
+if (present(out)) out = xx%strike * 2
+if (allocated(grown)) then
+  grown = [grown, size(grown) + 1]
+else
+  grown = [1]
+end if
+end subroutine
+subroutine sort_by_strike(xx)
+type(q), intent(in out), target :: xx(:)
+type(q), pointer :: yy(:)
+type(q) :: t
+yy => xx
+if (yy(1)%strike > yy(2)%strike) then
+  t = yy(1); yy(1) = yy(2); yy(2) = t
+end if
+end subroutine
+subroutine fill(v, s)
+real, intent(out) :: v(:,:)
+character(len=*), intent(out) :: s
+v = 7
+s = "filled"
+end subroutine
+end module
+program p
+use m
+implicit none
+type(q) :: a(3)
+real, allocatable :: r(:)
+integer, allocatable :: g(:)
+real :: w(2,3)
+character(len=8) :: s
+a%sym = ["ab  ","cd  ","ef  "]
+a%strike = [3.0, 1.0, 2.0]
+call summary(a, "T1", grown=g)
+call summary(a(2:), flags=[1,2,3], out=r, grown=g, label="L", verbose=.true.)
+print *, r, g
+call sort_by_strike(a(1:2))
+print *, a%strike
+w = 0
+call fill(w(:,2:), s)
+print *, w, "[", s, "]"
+end program
+'''
+
+OPTIONAL_ARGUMENTS_OUTPUT = '''fmt=T1
+no fmt
+ ab   3.0
+ cd   1.0
+ ef   2.0
+no fmt
+fmt=L
+ flags 6 3
+ verbose
+ cd   1.0
+ ef   2.0
+ 2.0 4.0 1 2
+ 1.0 3.0 2.0
+ 0.0 0.0 7.0 7.0 7.0 7.0 [filled  ]
+'''
+
+PASSED_ON = '''module m2
+implicit none
+type :: rec
+  integer :: n = 5
+  real :: v
+end type
+contains
+subroutine inner(x, w)
+real, intent(in) :: x(:)
+real, intent(in), optional :: w(:)
+if (present(w)) then
+  print *, "weighted", sum(x*w)
+else
+  print *, "plain", sum(x)
+end if
+end subroutine
+subroutine outer(x, w)
+real, intent(in) :: x(:)
+real, intent(in), optional :: w(:)
+call inner(x, w)
+call inner(w=w, x=x)
+end subroutine
+subroutine reset(r)
+type(rec), intent(out) :: r(:)
+r%v = 1.5
+end subroutine
+subroutine pad(s, t)
+character(len=6), intent(in out) :: s
+character(len=*), intent(in) :: t
+s = trim(s) // t
+end subroutine
+real function total(x)
+real, intent(in) :: x(:)
+call outer(x)
+total = sum(x)
+end function
+end module
+program p2
+use m2
+implicit none
+real :: a(3) = [1.0, 2.0, 3.0]
+real :: t
+type(rec) :: r(2)
+character(len=6) :: s = "ab"
+call outer(a, [1.0, 0.0, 1.0])
+call outer(a(2:))
+r%n = 0
+call reset(r)
+print *, r%n, r%v
+call pad(s, "cd")
+print *, "[", s, "]"
+t = total(a)
+print *, t
+end program
+'''
+
+PASSED_ON_OUTPUT = ''' weighted 4.0
+ weighted 4.0
+ plain 5.0
+ plain 5.0
+ 5 5 1.5 1.5
+ [abcd  ]
+ plain 6.0
+ plain 6.0
+ 6.0
+'''
+
+RECURSIVE_GENERIC = '''module m3
+implicit none
+interface show
+  module procedure show_vec, show_int
+end interface
+contains
+recursive subroutine show_vec(x)
+real, intent(in) :: x(:)
+print *, "vec", size(x)
+if (size(x) > 1) call show(x(2:))
+end subroutine
+subroutine show_int(n)
+integer, intent(in) :: n
+print *, n
+end subroutine
+end module
+program p3
+use m3
+call show([1.0, 2.0, 3.0])
+end program
+'''
+
+RECURSIVE_GENERIC_OUTPUT = """ vec 3
+ vec 2
+ vec 1
+"""
+
+
+ELEMENTAL_CHARACTER = '''module m4
+implicit none
+type :: d
+   integer :: year, month
+end type d
+contains
+elemental function date_number(date,period) result(ii)
+type(d), intent(in) :: date
+character (len=*), intent(in) :: period
+integer :: ii
+select case (period)
+   case ("year")
+      ii = date%year
+   case default
+      ii = date%month
+end select
+end function date_number
+subroutine show(ivec, n)
+integer, intent(in) :: ivec(:)
+integer, intent(out) :: n
+n = sum(ivec)
+end subroutine show
+subroutine pos(dates,period,n)
+type(d), intent(in) :: dates(:)
+character (len=*), intent(in) :: period
+integer, intent(out) :: n
+call show(date_number(dates,period),n)
+end subroutine pos
+end module m4
+program main
+use m4
+implicit none
+type(d) :: x(3)
+integer :: n
+x = [d(2001,1), d(2002,2), d(2003,3)]
+call pos(x, "year", n)
+print *, n
+call pos(x, "month", n)
+print *, n
+end program main
+'''
+
+ELEMENTAL_CHARACTER_OUTPUT = ' 6006\n 6\n'
+
+
+def decisions(source):
+    with tempfile.TemporaryDirectory(prefix='outlined-') as tmp:
+        path = Path(tmp) / 'main.f90'
+        path.write_text(source, encoding='utf-8')
+        env = dict(os.environ, RFORT_OUTLINE_REPORT='1')
+        err = subprocess.run([COMPILER, 'check', path], cwd=tmp, capture_output=True, env=env,
+                             text=True, encoding='utf-8', errors='replace', timeout=120).stderr
+    found = {}
+    for line in err.splitlines():
+        if line.startswith('[outline] '):
+            name, decision = line[len('[outline] '):].split(': ', 1)
+            found[name] = decision
+    return found
+
+
+class OutlinedProcedures(unittest.TestCase):
+    check = test_deallocate.Deallocate.check
+
+    def test_optional_allocatable_target_and_intent_out_dummies(self):
+        self.check(OPTIONAL_ARGUMENTS, OPTIONAL_ARGUMENTS_OUTPUT)
+        found = decisions(OPTIONAL_ARGUMENTS)
+        for name in ['summary', 'sort_by_strike', 'fill', 'write_format']:
+            self.assertEqual(found.get(name), 'outlined', found)
+
+    def test_optional_dummies_passed_on_and_calls_from_functions(self):
+        self.check(PASSED_ON, PASSED_ON_OUTPUT)
+        found = decisions(PASSED_ON)
+        for name in ['inner', 'outer', 'reset', 'pad']:
+            self.assertEqual(found.get(name), 'outlined', found)
+
+    def test_recursion_through_a_generic_is_not_outlined(self):
+        self.check(RECURSIVE_GENERIC, RECURSIVE_GENERIC_OUTPUT)
+        self.assertEqual(decisions(RECURSIVE_GENERIC).get('show_vec'), 'recursive')
+
+
+    def test_copied_character_dummy_passed_to_an_elemental_function(self):
+        self.check(ELEMENTAL_CHARACTER, ELEMENTAL_CHARACTER_OUTPUT)
+        self.assertEqual(decisions(ELEMENTAL_CHARACTER).get('pos'), 'outlined')
+
+if __name__ == '__main__':
+    unittest.main()

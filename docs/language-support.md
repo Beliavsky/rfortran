@@ -3912,7 +3912,10 @@ array of records, runs as a loop over the elements. The function body is
 expanded once inside the loop, and an assumed-length dummy takes the length of
 its actual. This covers ELEMENTAL functions with CHARACTER dummies whatever
 their result type, including defined operators, as in
-`c(2:) == c(:n-1)` for records with CHARACTER components.
+`c(2:) == c(:n-1)` for records with CHARACTER components. A result length
+such as `len(text)` or `len(a)+len(b)` takes the actuals' element lengths
+here too, as in `s = replace_char(s,"_",",")` with `s` an ALLOCATABLE
+`character(len=100)` array.
 
 CHARACTER lengths must be constant after specialization, and locals must be
 explicitly declared. Runtime-length actuals

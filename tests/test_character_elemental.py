@@ -200,6 +200,44 @@ print *, count(c == c(1))
 end
 """, " T F T T T\n 2 2 3 5\n T F\n 2\n")
 
+    def test_result_length_from_dummies_on_runtime_arrays(self):
+        # character(len=len(text)) takes the length of the actual's elements
+        # when the function is applied to an ALLOCATABLE array.
+        self.check("""module m
+implicit none
+contains
+elemental function replace_char(text,old_char,new_char) result(new_text)
+character (len=*), intent(in) :: text,old_char,new_char
+character (len=len(text))     :: new_text
+integer                       :: i
+new_text = text
+do i=1,len(text)
+   if (index(old_char,new_text(i:i)) /= 0) new_text(i:i) = new_char
+end do
+end function replace_char
+elemental function join(a,b) result(c)
+character(len=*),intent(in)::a,b
+character(len=len(a)+len(b))::c
+c=a//b
+end function join
+end module m
+program p
+use m
+implicit none
+character (len=100), allocatable :: s(:)
+character (len=4), allocatable :: t(:)
+integer :: n
+read (*,*) n
+allocate (s(n), t(n))
+s = ["a_b  ","c_d_e","f    "]
+s = replace_char(s,"_",",")
+print "(a)", (trim(s(n)), n=1,size(s))
+t = ["ab","cd","ef"]
+print "(3('[',a,']'))", join(t,"xy")
+print *, len(join(t,"xy")), size(join(t,"xy"))
+end program p
+""", "a,b\nc,d,e\nf\n[ab  xy][cd  xy][ef  xy]\n 6 3\n", data="3\n")
+
     def test_named_arguments_and_formatted_write(self):
         self.check("""program main
 write(*,'(a)',advance='no')copy(a='ab')

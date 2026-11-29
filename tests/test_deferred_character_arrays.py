@@ -299,5 +299,83 @@ end program
 """, error="storage capacity")
 
 
+    def test_allocatable_local_with_length_expression(self):
+        # character(len=len(lines)), allocatable :: lines_(:) takes the length
+        # of the actual argument of each call.
+        self.check("""module m
+implicit none
+contains
+subroutine read_lines(lines, infile, nmax)
+character (len=*), intent(out), allocatable :: lines(:)
+character (len=*), intent(in)               :: infile
+integer          , intent(in), optional     :: nmax
+integer :: nmax_, i, iu, ierr, nread
+character (len=len(lines)), allocatable     :: lines_(:)
+nmax_ = 100
+if (present(nmax)) nmax_ = nmax
+allocate (lines_(nmax_))
+print *, "width", len(lines_), size(lines_)
+open (newunit=iu, file=infile, action="read")
+nread = nmax_
+do i = 1, nmax_
+   read (iu, "(a)", iostat=ierr) lines_(i)
+   if (ierr /= 0) then
+      nread = i - 1
+      exit
+   end if
+end do
+close (iu)
+allocate (lines(nread))
+lines = lines_(1:nread)
+end subroutine
+end module
+program p
+use m
+character (len=12), allocatable :: a(:)
+character (len=3), allocatable :: b(:)
+integer :: iu, i
+open (newunit=iu, file="a5.txt", action="write")
+write (iu, "(a)") "first line", "second", "third and longer"
+close (iu)
+call read_lines(a, "a5.txt", nmax=1000)
+print *, size(a), ("[" // a(i) // "]", i = 1, size(a))
+call read_lines(b, "a5.txt")
+print *, size(b), ("[" // b(i) // "]", i = 1, size(b))
+end program
+""", ' width 12 1000\n 3 [first line  ][second      ][third and lo]\n width 3 100\n 3 [fir][sec][thi]\n')
+
+    def test_function_result_with_length_expression(self):
+        # A function result declared character(len=len(xx)), allocatable keeps
+        # its declared length, as a defined operator requires.
+        self.check("""module m
+implicit none
+interface operator (.exclude.)
+   module procedure diff_vec_char
+end interface
+contains
+subroutine set_alloc(xx, yy)
+character (len=*), intent(in) :: xx(:)
+character (len=*), intent(out), allocatable :: yy(:)
+allocate (yy(size(xx)))
+yy = xx
+end subroutine
+function diff_vec_char(xx,yy) result(zz)
+character (len=*)      , intent(in)  :: xx(:),yy(:)
+character (len=len(xx)), allocatable :: zz(:)
+integer                              :: i
+logical                              :: xuse(size(xx))
+forall (i=1:size(xx)) xuse(i) = all(yy /= xx(i))
+call set_alloc(pack(xx,xuse),zz)
+end function diff_vec_char
+end module
+program p
+use m
+character (len=4) :: a(4) = ["ab  ","cd  ","ef  ","gh  "]
+character (len=4), allocatable :: b(:)
+b = a .exclude. ["cd  ","gh  "]
+print *, size(b), "[", b, "]"
+end program
+""", ' 2 [ab  ef  ]\n')
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

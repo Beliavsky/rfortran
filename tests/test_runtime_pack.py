@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from test_record_read import ROOT, COMPILER, build_commands
 from run_ofort_compat import equivalent
+import test_deallocate
 
 class RuntimePackingTests(unittest.TestCase):
     def test_execution(self):
@@ -82,6 +83,47 @@ end program main
                 result=subprocess.run([COMPILER,"emit-obj",source,Path(tmp)/"main.obj"],capture_output=True,text=True,timeout=15)
                 self.assertNotEqual(result.returncode,0,operation)
                 self.assertIn("runtime PACK",result.stderr)
+
+class PackSubscripts(unittest.TestCase):
+    """PACK as a vector subscript has a run-time extent."""
+    check=test_deallocate.Deallocate.check
+    def test_pack_vector_subscript(self):
+        self.check(PROGRAM_PACK_SUBSCRIPT," 2 2 1.0 5.0 2.0 6.0\n")
+
+PROGRAM_PACK_SUBSCRIPT='''module m
+implicit none
+integer, parameter :: dp = kind(1.0d0)
+interface set_alloc
+   module procedure set_alloc_real_matrix
+end interface
+contains
+subroutine set_alloc_real_matrix(xx,yy)
+real(kind=dp) , intent(in)               :: xx(:,:)
+real(kind=dp) , intent(out), allocatable :: yy(:,:)
+allocate (yy(size(xx,1),size(xx,2)))
+yy = xx
+end subroutine set_alloc_real_matrix
+subroutine remove_zero_rows(xmat)
+real(kind=dp), intent(in out), allocatable :: xmat(:,:)
+integer                      , allocatable :: isel(:)
+integer                                    :: i,nrows
+nrows = size(xmat,1)
+allocate (isel(nrows))
+isel = 0
+do i=1,nrows
+   isel(i) = merge(i,0,maxval(abs(xmat(i,:))) > 0.0_dp)
+end do
+call set_alloc((xmat(pack(isel,isel>0),:)),xmat)
+end subroutine remove_zero_rows
+end module m
+program p
+use m
+real(kind=dp), allocatable :: a(:,:)
+allocate(a(3,2)); a = 0; a(1,:) = [1,2]; a(3,:) = [5,6]
+call remove_zero_rows(a)
+print *, shape(a), a
+end program p
+'''
 
 if __name__=="__main__":
     unittest.main()

@@ -129,7 +129,6 @@ program test_normal_mixture
    integer :: j, iterations
    logical :: converged
 
-   call random_seed()
    call simulate_mixture(x, true_weights, true_means, true_sds)
    weights = 1.0_dp/real(k,dp)
    means = [-1.0_dp, 2.0_dp]

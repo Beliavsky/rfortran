@@ -1399,11 +1399,11 @@ fn bound_dispatch_needed(body: &[Stmt], inherited: &Objects, defs: &Definitions)
     false
 }
 pub(crate) fn resolve(mut program: Program) -> Result<Program> {
-    program = tagged::resolve(program)?;
-    if needed(&program.body) { intrinsic::prepare(&mut program.body, &HashMap::new())?; }
+    program = crate::compile_profile::run("select_type.tagged", || tagged::resolve(program))?;
+    if crate::compile_profile::run("select_type.needed", || needed(&program.body)) { crate::compile_profile::run("select_type.intrinsic", || intrinsic::prepare(&mut program.body, &HashMap::new()))?; }
     let mut defs = Definitions::default();
-    defs.collect(&program.body);
-    program = runtime::resolve(program, &mut defs)?;
+    crate::compile_profile::run("select_type.collect", || defs.collect(&program.body));
+    program = crate::compile_profile::run("select_type.runtime", || runtime::resolve(program, &mut defs))?;
     // Module association has already made these names globally unique. A
     // persistent target may be reached through a pointer outside its defining
     // lexical host; its concrete type still belongs to that same storage.
@@ -1413,9 +1413,9 @@ pub(crate) fn resolve(mut program: Program) -> Result<Program> {
             globals.extend(objects(body, &Objects::new()));
         }
     }
-    if !needed(&program.body)
+    if crate::compile_profile::run("select_type.needed2", || !needed(&program.body)
         && (defs.bound_targets.is_empty()
-            || !bound_dispatch_needed(&program.body, &globals, &defs))
+            || !bound_dispatch_needed(&program.body, &globals, &defs)))
     {
         return Ok(program);
     }
@@ -1450,7 +1450,7 @@ pub(crate) fn resolve(mut program: Program) -> Result<Program> {
         names: vec![],
         serial: 0,
     };
-    lower.body(&mut program.body, &globals, &Dynamics::new())?;
+    crate::compile_profile::run("select_type.lower", || lower.body(&mut program.body, &globals, &Dynamics::new()))?;
     lower.binding_wrappers()?;
     let wrapper_entries: HashSet<_> = lower.wrappers.keys().cloned().collect();
     lower.install(&mut program.body);
@@ -1465,5 +1465,5 @@ pub(crate) fn resolve(mut program: Program) -> Result<Program> {
             .filter(|(n, _)| original.contains(n))
             .map(|(_, n)| n),
     );
-    crate::block_scopes::resolve(program)
+    crate::compile_profile::run("select_type.block_scopes", || crate::block_scopes::resolve(program))
 }

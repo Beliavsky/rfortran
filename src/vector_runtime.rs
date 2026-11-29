@@ -408,14 +408,44 @@ fn shape(e: &Expr, s: &Shapes) -> Result<Option<(TypeSpec, Vec<Expr>)>> {
         }
         Expr::Call(n,a) if s.contains_key(&format!("@elemental_function:{n}"))=>{
             let mut dims=vec![];
-            for arg in a {let Some((_,shape))=shape(arg,s)? else {return Ok(None)};if !shape.is_empty() {dims=shape;break;}}
-            Ok(Some((s[&format!("@elemental_function:{n}")].0.clone(),dims)))
+            let mut lengths=HashMap::new();
+            let (kind,params)=&s[&format!("@elemental_function:{n}")];
+            for (arg,param) in a.iter().zip(params.iter().map(Some).chain(std::iter::repeat(None))) {
+                let Some((kind,shape))=shape(arg,s)? else {return Ok(None)};
+                if let (Some(Expr::Ident(p)),TypeSpec::Character(Some(length)))=(param,&kind) {lengths.insert(p.clone(),*length);}
+                if dims.is_empty() && !shape.is_empty() {dims=shape;}
+            }
+            Ok(Some((elemental_result_kind(kind,&lengths),dims)))
         },
         Expr::Call(n, _) if s.contains_key(&format!("@array_function:{n}")) => Ok(None),
         Expr::Call(n, _) => Ok(s
             .get(&format!("@function:{n}"))
             .map(|(k, _)| (k.clone(), vec![]))),
         _ => Ok(None),
+    }
+}
+/// An elemental function's result type for actuals with these CHARACTER
+/// lengths, by dummy: `character(len=len(text))` has the length of `text`.
+fn elemental_result_kind(kind:&TypeSpec, lengths:&HashMap<String,usize>)->TypeSpec {
+    let TypeSpec::CharacterLength(e)=kind else {return kind.clone()};
+    let mut length=(**e).clone();
+    let mut known=true;
+    fn bind(e:&mut Expr, lengths:&HashMap<String,usize>, known:&mut bool) {
+        match e {
+            Expr::Call(n,a) if n=="len" && a.len()==1 => match &a[0] {
+                Expr::Ident(p) if lengths.contains_key(p) => *e=Expr::IntLit(lengths[p].to_string()),
+                _ => *known=false,
+            },
+            Expr::Bin(_,a,b) => {bind(a,lengths,known);bind(b,lengths,known);}
+            Expr::Un(_,a) => bind(a,lengths,known),
+            Expr::IntLit(_) => {},
+            _ => *known=false,
+        }
+    }
+    bind(&mut length,lengths,&mut known);
+    match crate::parameters::integer_constant(&length) {
+        Ok(n) if known => TypeSpec::Character(Some(n.max(0) as usize)),
+        _ => kind.clone(),
     }
 }
 /// Elemental intrinsics whose array arguments `shape` and `element` take
@@ -814,6 +844,9 @@ impl Lower {
                     e,
                     Expr::IntLit(_) | Expr::RealLit(_) | Expr::Logical(_) | Expr::Str(_)
                 ) && constant(e).is_none()
+                    // A deferred-length variable is read in place: an
+                    // elemental call cannot change it.
+                    && !(matches!(e, Expr::Ident(_)) && crate::substrings::deferred(&kind))
                 {
                     self.serial += 1;
                     let n = format!("@vector_runtime_operand_{}", self.serial);
@@ -1926,7 +1959,11 @@ fn elemental_function_inner(
             })
             .context("elemental scalar dummy requires a declared type")?;
         // An assumed-length CHARACTER dummy takes the length of its actual.
-        let assumed = matches!(expected, TypeSpec::CharacterAssumed) && matches!(actual_kind, TypeSpec::Character(Some(_)));
+        // A scalar deferred-length actual, as a copied dummy of an outlined
+        // procedure, is held in a deferred-length temporary.
+        let assumed = matches!(expected, TypeSpec::CharacterAssumed)
+            && (matches!(actual_kind, TypeSpec::Character(Some(_)))
+                || actual_dims.is_empty() && crate::substrings::deferred(actual_kind));
         if !assumed && !crate::pointers::same_kind(expected, actual_kind) {
             bail!("type mismatch for elemental function dummy `{param}`");
         }
@@ -2015,6 +2052,15 @@ fn elemental_function_inner(
             }
             Expr::Index(array, lower.selected(&selected, &vars))
         };
+        // A deferred-length scalar variable, which the call only reads, is
+        // the dummy itself.
+        if crate::substrings::deferred(expected) {
+            let Expr::Ident(n) = &value else {
+                bail!("deferred-length CHARACTER actual for elemental dummy `{param}` must be a variable");
+            };
+            names.insert(param.clone(), n.clone());
+            continue;
+        }
         lower.serial += 1;
         let temp = format!("@vector_elemental_argument_{}", lower.serial);
         invocation.push(Stmt::VarDecl {
@@ -2035,6 +2081,11 @@ fn elemental_function_inner(
         }
         names.insert(param.clone(), temp);
     }
+    let lengths = params.iter().zip(&info).filter_map(|(p, (kind, _))| match kind {
+        TypeSpec::Character(Some(n)) => Some((p.clone(), *n)),
+        _ => None,
+    }).collect();
+    let kind = &elemental_result_kind(kind, &lengths);
     let output = lower.buffer(kind.clone(), &dims, out, s)?;
     lower.serial += 1;
     let scalar_result = format!("@vector_elemental_result_{}", lower.serial);
@@ -2139,6 +2190,7 @@ pub(super) fn resolve(
             match stmt {
                 Stmt::Function {
                     name,
+                    params,
                     return_type,
                     body,
                     elemental,
@@ -2161,7 +2213,8 @@ pub(super) fn resolve(
                         symbols.insert(format!("@array_function:{name}"),(TypeSpec::Logical,vec![]));
                     }
                     if let Some(kind) = kind {
-                        if *elemental {symbols.insert(format!("@elemental_function:{name}"),(kind.clone(),vec![]));}
+                        // The dummies, for a result length such as len(text).
+                        if *elemental {symbols.insert(format!("@elemental_function:{name}"),(kind.clone(),params.iter().map(|p|Expr::Ident(p.clone())).collect()));}
                         symbols.insert(format!("@function:{name}"), (kind, vec![]));
                     }
                     signatures(body, symbols);
