@@ -19,15 +19,24 @@
 //!   procedure runs with it when it is present and without it otherwise.
 //!
 //! A subroutine is outlined when every array dummy is assumed-shape, no
-//! dummy is a POINTER, a VALUE or a CHARACTER array, and it is not ELEMENTAL,
-//! PURE or recursive and has no internal procedures. Other subroutines keep
-//! their specialization. RFORT_NO_OUTLINE=1 turns outlining off, and
+//! dummy is a POINTER, a VALUE, a CHARACTER array, a TARGET array or a record
+//! of a finalizable type, and it is not ELEMENTAL, PURE, recursive, a FINAL
+//! or defined input/output procedure and has no internal procedures or DO
+//! CONCURRENT. An INTENT(IN) dummy it defines, which is diagnosed where the
+//! subroutine is specialized, and a CHARACTER dummy used as an internal file
+//! or IOMSG also keep the specialization. So does a subroutine whose
+//! statements, times the number of places it is called from, are fewer than
+//! `SMALL`: copying it is cheap. RFORT_NO_OUTLINE=1 turns outlining off,
+//! RFORT_OUTLINE_ALL=1 outlines small subroutines too, and
 //! RFORT_OUTLINE_REPORT=1 lists the decision for each module subroutine.
 use crate::ast::{Expr, Program, Stmt, TypeSpec};
 use crate::procedure_arguments::{children, expressions, visit_expr};
 use std::collections::{HashMap, HashSet};
 
 const MARK: &str = "outlined__";
+
+/// Statements times call sites below which a subroutine is not outlined.
+const SMALL: usize = 400;
 
 fn id(n: &str) -> Expr {
     Expr::Ident(n.into())
@@ -66,7 +75,76 @@ fn assumed_shape(dims: &[Expr]) -> bool {
 }
 
 /// How each dummy of the subroutine is outlined, or None to keep it as it is.
-fn plan(name: &str, params: &[String], body: &[Stmt]) -> Option<Vec<Dummy>> {
+/// FINAL procedures, the types with FINAL procedures or with components of
+/// such types, and defined input/output procedures, by lower-case name.
+#[derive(Default)]
+struct Finals {
+    procedures: HashSet<String>,
+    types: HashSet<String>,
+    io: HashSet<String>,
+}
+
+fn finals(p: &Program) -> Finals {
+    fn types(body: &[Stmt], out: &mut Vec<(String, Vec<(String, String)>, Vec<String>)>) {
+        for s in body {
+            if let Stmt::DerivedType { name, components, bindings } = s {
+                let parts = components.iter().filter_map(|c| match c {
+                    Stmt::DerivedDecl { type_name, .. } => Some(type_name.to_ascii_lowercase()),
+                    _ => None,
+                }).collect();
+                out.push((name.to_ascii_lowercase(), bindings.clone(), parts));
+            }
+            let mut copy = s.clone();
+            for b in children(&mut copy) {
+                types(b, out);
+            }
+        }
+    }
+    fn interfaces(body: &[Stmt], out: &mut HashSet<String>) {
+        for s in body {
+            if let Stmt::CallSub { name, args } = s {
+                if name.starts_with(crate::defined_io::INTERFACE) {
+                    out.extend(args.iter().filter_map(|a| match a {
+                        Expr::Ident(n) => Some(n.to_ascii_lowercase()),
+                        _ => None,
+                    }));
+                }
+            }
+            let mut copy = s.clone();
+            for b in children(&mut copy) {
+                interfaces(b, out);
+            }
+        }
+    }
+    let mut all = vec![];
+    types(&p.body, &mut all);
+    let mut f = Finals::default();
+    interfaces(&p.body, &mut f.io);
+    for (name, bindings, _) in &all {
+        for (k, target) in bindings {
+            if k.starts_with("@final:") {
+                f.procedures.insert(target.to_ascii_lowercase());
+                f.types.insert(name.clone());
+            }
+            if k.starts_with("@defined_io") {
+                f.io.insert(target.to_ascii_lowercase());
+            }
+        }
+    }
+    // A type with a finalizable component is finalized with it.
+    loop {
+        let more: Vec<String> = all.iter()
+            .filter(|(n, _, parts)| !f.types.contains(n) && parts.iter().any(|t| f.types.contains(t)))
+            .map(|(n, _, _)| n.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        f.types.extend(more);
+    }
+    f
+}
+
+fn plan(name: &str, params: &[String], body: &[Stmt], finals: &Finals) -> Option<Vec<Dummy>> {
     let mut plan = vec![];
     let mut copied = 0;
     for p in params {
@@ -97,8 +175,18 @@ fn plan(name: &str, params: &[String], body: &[Stmt]) -> Option<Vec<Dummy>> {
             continue;
         };
         let character = matches!(kind, Some(TypeSpec::Character(_) | TypeSpec::CharacterAssumed | TypeSpec::CharacterLength(_)));
+        // The specialized subroutine diagnoses a definition of an INTENT(IN)
+        // dummy, which the copy would not.
+        if has("intent(in)") && modifies(body, p) {
+            return None;
+        }
+        if character && dims.is_empty() && io_control(body, p) {
+            return None;
+        }
         if !dims.is_empty() {
-            if !assumed_shape(&dims) || character {
+            // A pointer associated with a TARGET dummy during the call
+            // stays associated with its actual, which a copy would break.
+            if !assumed_shape(&dims) || character || target {
                 return None;
             }
         } else if !character {
@@ -128,6 +216,8 @@ fn plan(name: &str, params: &[String], body: &[Stmt]) -> Option<Vec<Dummy>> {
                 }
                 declaration.push(Stmt::ArrayDecl { kind, name: global.clone(), dims: dims.clone() });
             }
+            // Copies of finalizable records would be finalized.
+            (None, Some(type_name)) if finals.types.contains(&type_name.to_ascii_lowercase()) => return None,
             (None, Some(type_name)) => {
                 let mut attributes = vec!["allocatable".to_string()];
                 if target {
@@ -144,6 +234,112 @@ fn plan(name: &str, params: &[String], body: &[Stmt]) -> Option<Vec<Dummy>> {
         plan.push(Dummy::Copied { global, rank: dims.len(), declaration, optional, allocatable });
     }
     (copied > 0).then_some(plan)
+}
+
+/// Whether any statement of `body`, at any depth, satisfies `f`.
+fn any_statement(body: &[Stmt], f: &mut impl FnMut(&Stmt) -> bool) -> bool {
+    body.iter().any(|s| {
+        if f(s) {
+            return true;
+        }
+        let mut copy = s.clone();
+        children(&mut copy).into_iter().any(|b| any_statement(b, f))
+    })
+}
+
+fn mentions(e: &Expr, p: &str) -> bool {
+    let mut e = e.clone();
+    let mut found = false;
+    visit_expr(&mut e, &mut |e| match e {
+        Expr::Ident(n) | Expr::Section { name: n, .. } => found |= n == p,
+        Expr::Call(n, _) => found |= n == p,
+        _ => {}
+    });
+    found
+}
+
+/// The variable an assignment target names, without components.
+fn base(name: &str) -> &str {
+    name.split(['%', '(']).next().unwrap_or(name)
+}
+
+/// Whether `body` assigns to, reads into, allocates or deallocates `p` or
+/// part of it.
+fn modifies(body: &[Stmt], p: &str) -> bool {
+    any_statement(body, &mut |s| match s {
+        Stmt::Assign { name, .. } | Stmt::AssignIndex { name, .. } => base(name) == p,
+        Stmt::Read { args } => args.iter().any(|a| mentions(a, p)),
+        Stmt::CallSub { name, args } => matches!(name.as_str(), "@allocate" | "@deallocate" | "move_alloc")
+            && args.iter().any(|a| mentions(a, p)),
+        _ => false,
+    })
+}
+
+/// Whether `p` is an internal file, or an IOMSG variable, of an input/output
+/// statement: those require a CHARACTER variable of fixed length.
+fn io_control(body: &[Stmt], p: &str) -> bool {
+    any_statement(body, &mut |s| match s {
+        Stmt::Read { args } => args.iter().any(|a| mentions(a, p)),
+        Stmt::CallSub { name, args } if name.starts_with('@') => {
+            let mut found = name.contains("write") && args.first().is_some_and(|a| mentions(a, p));
+            found |= name == crate::initialized::MAY_DEFINE && args.iter().any(|a| mentions(a, p));
+            for a in args {
+                let mut a = a.clone();
+                visit_expr(&mut a, &mut |e| {
+                    if let Expr::Call(n, v) = e {
+                        found |= n.contains("iomsg") && v.iter().any(|v| mentions(v, p));
+                    }
+                });
+            }
+            found
+        }
+        _ => false,
+    })
+}
+
+/// The number of statements of `body`, at any depth.
+fn statements(body: &[Stmt]) -> usize {
+    let mut n = 0;
+    any_statement(body, &mut |_| {
+        n += 1;
+        false
+    });
+    n
+}
+
+/// The number of places each procedure is called from, by lower-case name
+/// without a module prefix. A call through a generic name counts for each
+/// of its specific procedures.
+fn sites(p: &Program) -> HashMap<String, usize> {
+    fn bare(n: &str) -> String {
+        n.rsplit('$').next().unwrap_or(n).to_ascii_lowercase()
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut generics: HashMap<String, Vec<String>> = HashMap::new();
+    any_statement(&p.body, &mut |s| {
+        let mut s = s.clone();
+        if let Stmt::GenericInterface { name, procedures, .. } = &s {
+            generics.entry(bare(name)).or_default().extend(procedures.iter().map(|p| bare(p)));
+        }
+        if let Stmt::CallSub { name, .. } = &s {
+            *counts.entry(bare(name)).or_default() += 1;
+        }
+        for e in expressions(&mut s) {
+            visit_expr(e, &mut |e| {
+                if let Expr::Call(n, _) = e {
+                    *counts.entry(bare(n)).or_default() += 1;
+                }
+            });
+        }
+        false
+    });
+    for (g, specifics) in generics {
+        let n = counts.get(&g).copied().unwrap_or(0);
+        for s in specifics {
+            *counts.entry(s).or_default() += n;
+        }
+    }
+    counts
 }
 
 fn keyword(e: &Expr) -> bool {
@@ -492,8 +688,10 @@ fn dummies(p: &Program) -> Dummies {
     out
 }
 
-fn outline(module_name: &str, module: &mut Vec<Stmt>, graph: &HashMap<String, HashSet<String>>, procedures: &Dummies) {
+fn outline(module_name: &str, module: &mut Vec<Stmt>, graph: &HashMap<String, HashSet<String>>, procedures: &Dummies, finals: &Finals,
+           sites: &HashMap<String, usize>) {
     let report = std::env::var_os("RFORT_OUTLINE_REPORT").is_some();
+    let all = std::env::var_os("RFORT_OUTLINE_ALL").is_some();
     let mut globals = vec![];
     let mut added = vec![];
     for s in module.iter_mut() {
@@ -508,12 +706,22 @@ fn outline(module_name: &str, module: &mut Vec<Stmt>, graph: &HashMap<String, Ha
             Some("recursive")
         } else if body.iter().any(|s| matches!(s, Stmt::Subroutine { .. } | Stmt::Function { .. })) {
             Some("internal procedures")
+        } else if finals.procedures.contains(&name.to_ascii_lowercase()) {
+            Some("final")
+        } else if finals.io.contains(&name.to_ascii_lowercase()) {
+            Some("defined input/output")
+        } else if any_statement(body, &mut |s| matches!(s, Stmt::CallSub { name, .. } if name == "@do_concurrent" || name == "@concurrent_reduce")) {
+            // Copies of dummies are module storage, which DO CONCURRENT
+            // cannot write in parallel.
+            Some("do concurrent")
+        } else if !all && statements(body) * sites.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) < SMALL {
+            Some("small")
         } else if body.iter().any(|s| matches!(s, Stmt::CallSub { name, .. } if name == "@entry")) {
             Some("ENTRY")
         } else {
             None
         };
-        let mut plan = if reason.is_some() { None } else { plan(name, params, body) };
+        let mut plan = if reason.is_some() { None } else { plan(name, params, body, finals) };
         // The outlined body passes OPTIONAL dummies on only when present.
         let mut inner = body.clone();
         if let Some(dummies) = &plan {
@@ -593,23 +801,7 @@ fn outline(module_name: &str, module: &mut Vec<Stmt>, graph: &HashMap<String, Ha
     if globals.is_empty() {
         return;
     }
-    // Only the module's own wrappers use these, so other program units do not
-    // import them: every scope that uses the module would otherwise carry them.
-    let mut private: Vec<String> = added.iter().filter_map(|s| match s {
-        Stmt::Subroutine { name, .. } => Some(name.clone()),
-        _ => None,
-    }).collect();
-    for s in &globals {
-        match s {
-            Stmt::VarDecl { names, .. } | Stmt::DerivedDecl { names, .. } => private.extend(names.iter().cloned()),
-            Stmt::ArrayDecl { name, .. } => private.push(name.clone()),
-            Stmt::InitializedDecl { entities, .. } => private.extend(entities.iter().map(|(n, _)| n.clone())),
-            _ => {}
-        }
-    }
-    private.sort();
-    private.dedup();
-    globals.push(Stmt::Accessibility { public: false, names: private });
+    // The wrappers are expanded in the calling scopes, so these stay PUBLIC.
     let first = module.iter().position(|s| matches!(s, Stmt::Subroutine { .. } | Stmt::Function { .. })).unwrap_or(module.len());
     module.splice(first..first, globals);
     module.extend(added);
@@ -632,9 +824,11 @@ pub(crate) fn resolve(mut p: Program) -> Program {
         for e in edges { eprintln!("[outline graph] {e}"); }
     }
     let procedures = dummies(&p);
+    let finals = finals(&p);
+    let sites = sites(&p);
     for s in &mut p.body {
         if let Stmt::Module { name, body } = s {
-            outline(&name.to_ascii_lowercase(), body, &g, &procedures);
+            outline(&name.to_ascii_lowercase(), body, &g, &procedures, &finals, &sites);
         }
     }
     p

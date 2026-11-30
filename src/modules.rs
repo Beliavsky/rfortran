@@ -1146,8 +1146,12 @@ pub(crate) fn bind_scope(body: &mut Vec<Stmt>) -> Result<()> {
                         .context("missing module allocation descriptor")?
                         .0
                         .clone();
+                    // Lower bounds start at 1, as ALLOCATE without explicit
+                    // bounds leaves them.
                     let value = if matches!(kind, TypeSpec::Logical) {
                         Expr::Logical(false)
+                    } else if field.starts_with("lower") {
+                        Expr::IntLit("1".into())
                     } else {
                         Expr::IntLit("0".into())
                     };

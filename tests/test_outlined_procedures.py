@@ -3,7 +3,8 @@ compiled once, out of line: the subroutine copied into each call site only
 copies those dummies into module storage, calls the out-of-line body and
 copies back what the body may define. OPTIONAL, ALLOCATABLE, TARGET and
 INTENT(OUT) dummies, OPTIONAL dummies passed on, and recursion through a
-generic name, which is not outlined, must behave as before.
+generic name, which is not outlined, must behave as before. Small
+subroutines are outlined here only because RFORT_OUTLINE_ALL is set.
 
 Run after cargo build --release: python tests/test_outlined_procedures.py
 Set RFORT_TEST_COMPILER to check another compiler build.
@@ -351,6 +352,15 @@ end
 PARTLY_DEFINED_OUTPUT = ' 1.0 2.0\n'
 
 
+def setUpModule():
+    # The programs here are small, which would not be outlined otherwise.
+    os.environ['RFORT_OUTLINE_ALL'] = '1'
+
+
+def tearDownModule():
+    os.environ.pop('RFORT_OUTLINE_ALL', None)
+
+
 def decisions(source):
     with tempfile.TemporaryDirectory(prefix='outlined-') as tmp:
         path = Path(tmp) / 'main.f90'
@@ -372,8 +382,11 @@ class OutlinedProcedures(unittest.TestCase):
     def test_optional_allocatable_target_and_intent_out_dummies(self):
         self.check(OPTIONAL_ARGUMENTS, OPTIONAL_ARGUMENTS_OUTPUT)
         found = decisions(OPTIONAL_ARGUMENTS)
-        for name in ['summary', 'sort_by_strike', 'fill', 'write_format']:
+        for name in ['summary', 'fill', 'write_format']:
             self.assertEqual(found.get(name), 'outlined', found)
+        # Pointers associated with a TARGET array dummy stay associated with
+        # the actual, which a copy would break.
+        self.assertEqual(found.get('sort_by_strike'), 'dummies not supported', found)
 
     def test_optional_dummies_passed_on_and_calls_from_functions(self):
         self.check(PASSED_ON, PASSED_ON_OUTPUT)
