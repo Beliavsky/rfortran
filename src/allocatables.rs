@@ -139,6 +139,21 @@ pub(crate) fn inquiry(name: &str, args: &[Expr], shapes: &Shapes) -> Result<Opti
     if args.len() > 2 {
         bail!("array inquiry KIND is not yet supported for runtime-sized allocatable arrays");
     }
+    // A DIM known only at run time selects among the axes with MERGE.
+    if let Some(dim) = args.get(1).filter(|d| crate::parameters::integer_constant(d).is_err()) {
+        let select = |values: Vec<Expr>| {
+            let mut values = values.into_iter().rev();
+            let last = values.next().expect("array inquiry of rank zero");
+            values.enumerate().fold(last, |rest, (i, value)| {
+                let axis = dimensions.len() - 1 - i;
+                Expr::Call("merge".into(), vec![value, rest, bin(BinOp::Eq, dim.clone(), int(axis as i64))])
+            })
+        };
+        let values: Vec<Expr> = dimensions.iter().enumerate().map(|(axis, extent)| {
+            if name == "size" { extent.clone() } else { bound(axis, extent.clone()) }
+        }).collect();
+        return Ok(Some(Expr::Call("int".into(), vec![guard(select(values))])));
+    }
     let axis = if let Some(dim) = args.get(1) {
         let dim = crate::parameters::integer_constant(dim)
             .context("array inquiry DIM must currently be a constant INTEGER")?;

@@ -288,6 +288,69 @@ end program
 MODULE_EXTENT_OUTPUT = ' 1 3 7 2012 2013 2014\n'
 
 
+RUNTIME_DIM = '''module m6
+implicit none
+contains
+subroutine combine(xx,yy,idim,combined)
+real, intent(in)  :: xx(:,:),yy(:,:)
+integer, intent(in)  :: idim
+real, allocatable, intent(out) :: combined(:,:)
+integer :: jdim,nx,ny,ncommon
+nx = size(xx,idim)
+ny = size(yy,idim)
+jdim = 3 - idim
+ncommon = size(xx,jdim)
+print *, "nx ny ncommon", nx, ny, ncommon, lbound(xx,idim), ubound(yy,jdim)
+if (idim == 1) then
+   allocate (combined(nx+ny,ncommon))
+   combined(:nx,:) = xx
+   combined(nx+1:,:) = yy
+else
+   allocate (combined(ncommon,nx+ny))
+   combined(:,:nx) = xx
+   combined(:,nx+1:) = yy
+end if
+end subroutine combine
+end module m6
+program main
+use m6
+implicit none
+real :: a(2,3), b(1,3), c(2,1)
+real, allocatable :: z(:,:)
+integer :: d
+a = reshape([1,2,3,4,5,6],[2,3]); b = 7; c = 8
+call combine(a,b,1,z)
+print *, shape(z), z
+d = 2
+call combine(a,c,d,z)
+print *, shape(z), z
+end program main
+'''
+
+RUNTIME_DIM_OUTPUT = ' nx ny ncommon 2 1 3 1 3\n 3 3 1.0 2.0 7.0 3.0 4.0 7.0 5.0 6.0 7.0\n nx ny ncommon 3 1 2 1 2\n 2 4 1.0 2.0 3.0 4.0 5.0 6.0 8.0 8.0\n'
+
+
+PARTLY_DEFINED = '''module m7
+implicit none
+contains
+subroutine fill(x, n)
+real, intent(inout) :: x(:)
+integer, intent(in) :: n
+x(n) = 2.0
+end subroutine
+end module m7
+use m7
+implicit none
+real :: a(3)
+a(1) = 1.0
+call fill(a, 3)
+print *, a(1), a(3)
+end
+'''
+
+PARTLY_DEFINED_OUTPUT = ' 1.0 2.0\n'
+
+
 def decisions(source):
     with tempfile.TemporaryDirectory(prefix='outlined-') as tmp:
         path = Path(tmp) / 'main.f90'
@@ -330,6 +393,14 @@ class OutlinedProcedures(unittest.TestCase):
     def test_automatic_derived_array_sized_by_a_module_allocatable(self):
         # As the copied array dummies of an outlined procedure are.
         self.check(MODULE_EXTENT, MODULE_EXTENT_OUTPUT)
+
+    def test_inquiry_of_a_copied_array_with_a_variable_dim(self):
+        self.check(RUNTIME_DIM, RUNTIME_DIM_OUTPUT)
+        self.assertEqual(decisions(RUNTIME_DIM).get('combine'), 'outlined')
+
+    def test_actual_with_elements_never_set_is_copied_unchecked(self):
+        self.check(PARTLY_DEFINED, PARTLY_DEFINED_OUTPUT)
+        self.assertEqual(decisions(PARTLY_DEFINED).get('fill'), 'outlined')
 
 if __name__ == '__main__':
     unittest.main()

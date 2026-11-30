@@ -408,11 +408,28 @@ fn copies(p: &str, global: &str, rank: usize, declaration: &[Stmt], allocatable:
     let defined = !input && (output || inout || crate::external_calls::defines(body, p));
     let allocated = |n: &str| Expr::Call("allocated".into(), vec![id(n)]);
     let assign = |name: &str, value: Expr| Stmt::Assign { name: name.into(), value };
+    // An actual may have elements that were never set, which the copy does
+    // not reference: it is not checked, and carries their definedness.
+    let copy = |to: &str, from: &str| {
+        let mut out = vec![
+            call(crate::initialized::UNCHECKED_BEGIN, vec![]),
+            assign(to, id(from)),
+            call(crate::initialized::UNCHECKED_END, vec![]),
+        ];
+        // Records, whose CHARACTER components keep no element flags, count
+        // as defined after the copy.
+        let numeric = declaration.iter().any(|s| matches!(s, Stmt::ArrayDecl { kind, .. }
+            if !matches!(kind, TypeSpec::Character(_) | TypeSpec::CharacterAssumed | TypeSpec::CharacterLength(_))));
+        if rank > 0 && numeric {
+            out.push(call(crate::initialized::COPY_INITIALIZATION, vec![id(to), id(from)]));
+        }
+        out
+    };
     let (mut copy_in, mut copy_out) = (vec![], vec![]);
     if allocatable {
         // The allocation moves to the module variable and back.
         if input {
-            copy_in.extend(guarded(allocated(p), vec![assign(global, id(p))]));
+            copy_in.extend(guarded(allocated(p), copy(global, p)));
             copy_out.extend(guarded(allocated(global), vec![call("@deallocate", vec![id(global)])]));
         } else {
             let entry = if output { call("@deallocate", vec![id(p)]) } else { call("move_alloc", vec![id(p), id(global)]) };
@@ -428,10 +445,10 @@ fn copies(p: &str, global: &str, rank: usize, declaration: &[Stmt], allocatable:
         let blanks = Expr::Call("repeat".into(), vec![Expr::Str(" ".into()), Expr::Call("len".into(), vec![id(p)])]);
         copy_in.push(assign(global, blanks));
     } else {
-        copy_in.push(assign(global, id(p)));
+        copy_in.extend(copy(global, p));
     }
     if defined {
-        copy_out.push(assign(p, id(global)));
+        copy_out.extend(copy(p, global));
     }
     if declaration.iter().any(|s| matches!(s, Stmt::DerivedDecl { .. })
         || matches!(s, Stmt::DummyIntent { intent, .. } if intent == "allocatable")) {
