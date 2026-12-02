@@ -204,10 +204,72 @@ more is now allocated on the heap when its declaration is first reached, and
 keeps its value for the rest of the run, as the static block did; the
 executable is 12 MB.
 
-Larger programs of the same kind remain out of reach, because each call of a
-procedure with array or CHARACTER dummies is expanded in its caller. The main
-program of `xarch_1_sim.f90` (with `arch_sim.f90`) reaches about 28 million
-Cranelift instructions, beyond the 16,777,215 a Cranelift function can hold;
-the compiler reports this as a procedure too large to compile. Others exceed
-Cranelift's limit on the machine code of one function ("Code for function is
-too large").
+Larger programs of the same kind were out of reach, because each call of a
+procedure with array or CHARACTER dummies is expanded in its caller. Before
+outlining (next section), the main program of `xarch_1_sim.f90` (with
+`arch_sim.f90`) reached about 28 million Cranelift instructions, beyond the
+16,777,215 a Cranelift function can hold; the compiler reports this as a
+procedure too large to compile. Others exceed Cranelift's limit on the machine
+code of one function ("Code for function is too large"). Outlining reduces the
+expansion but does not remove it, and some programs still fail this way.
+
+## Outlined module subroutines
+
+`src/outlined_procedures.rs` keeps a large module subroutine from being copied
+into every caller. Its body becomes one outlined subroutine,
+`outlined__<name>`, compiled once. Only a small wrapper is still specialized
+at each call: it copies the assumed-shape array and CHARACTER scalar dummies
+into module variables `outlined__<name>__<dummy>`, calls the outlined body, and
+copies back the dummies the body may define. Fortran allows a dummy that is not
+a POINTER to be associated by copy-in and copy-out.
+
+- An ALLOCATABLE array dummy moves its allocation to the module variable and
+  back with MOVE_ALLOC; an INTENT(IN) one is copied.
+- An absent OPTIONAL dummy is not copied; PRESENT reads a flag the wrapper
+  sets.
+- Local arrays of the body whose bounds use a copied dummy, such as
+  `integer :: jpos(size(ivec))`, become ALLOCATABLE and are allocated after
+  the declarations.
+
+A subroutine keeps its per-call specialization when:
+
+- it is never called, ELEMENTAL, PURE, recursive, a FINAL or defined
+  input/output procedure, or has internal procedures or DO CONCURRENT;
+- a dummy is a POINTER, VALUE, CHARACTER array, TARGET array, record of a
+  finalizable type, or an array that is not assumed-shape;
+- it defines an INTENT(IN) dummy, which is diagnosed only in the specialized
+  copy;
+- a CHARACTER dummy is read into, is an internal file or IOMSG, or is an
+  input/output specifier other than ADVANCE;
+- its statements times its call sites are fewer than 400 (`SMALL`): copying
+  it is cheap.
+
+Environment variables:
+
+- `RFORT_NO_OUTLINE=1` turns outlining off.
+- `RFORT_OUTLINE_ALL=1` outlines small subroutines too.
+- `RFORT_OUTLINE_REPORT=1` prints `[outline] name: decision` for each module
+  subroutine, and ``[outline why] name: dummy `p` reason`` for a dummy that
+  blocks outlining.
+
+Tests are in `tests/test_outlined_procedures.py`.
+
+### Remaining limits
+
+Only subroutines are outlined. Functions with array dummies, and subroutines
+kept specialized by the rules above, are still expanded at every call. The
+atp program (`xstraddle_atm_production.f90` and its modules) shows the
+effect. Its main program lowers to about 335,000 statements; with
+`RFORT_OUTLINE_ALL=1` it is still about 300,000, and code generation fails with
+"Code for function is too large". Most of the remainder comes from:
+
+- copies of array functions: `mean` 217 times, `expectile` 84 and
+  `percentile` 54;
+- outlining wrappers, which are still specialized per call; the one for
+  `rank_real` is about 255 statements, copied 138 times;
+- 56 subroutines with CHARACTER array dummies, among them
+  `read_time_series_production`, which the main program calls.
+
+Ways forward include outlining functions with array dummies, copying
+CHARACTER arrays into module variables of fixed length, making wrappers
+smaller, and splitting a main program too large for one Cranelift function.
