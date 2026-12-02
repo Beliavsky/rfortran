@@ -713,14 +713,16 @@ impl Resolver {
     fn name_type(&self, name: &str, vars: &Vars) -> Ty {
         if let Some((object, component)) = name.split_once('%') {
             fn part(t:&Ty)->Ty {match t {Ty::Array(t,r)=>Ty::Array(Box::new(part(t)),*r),Ty::Scalar(TypeSpec::Complex(k))=>scalar(&if k=="8"{TypeSpec::DoublePrecision}else{TypeSpec::Real}),_=>Ty::Unknown}}
-            if matches!(component,"re"|"im") {if let Some(t)=vars.get(object) {let result=part(t);if known_type(&result){return result;}}}
+            // A use-associated variable is a module object.
+            let object_type = vars.get(object).or_else(|| self.module_objects.get(object));
+            if matches!(component,"re"|"im") {if let Some(t)=object_type {let result=part(t);if known_type(&result){return result;}}}
 
-            if let Some(Ty::Array(inner,rank))=vars.get(object) {
+            if let Some(Ty::Array(inner,rank))=object_type {
                 if let Ty::Derived(ty)=inner.as_ref() {
                     return self.array_component_path(ty, component, *rank);
                 }
             }
-            if let Some(Ty::Derived(ty)) = vars.get(object) {
+            if let Some(Ty::Derived(ty)) = object_type {
                 return self.component_path(ty, component);
             }
         }

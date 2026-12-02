@@ -197,13 +197,42 @@ pub fn resolve(mut p: Program) -> Result<Program> {
             _=>false,
         })
     }
+    // Module variables, by their module-qualified names, for scopes that
+    // reach them by USE rather than as their host.
+    fn module_variables(body: &[Stmt], vars: &mut HashMap<String, (TypeSpec, usize)>, readonly: &mut HashSet<String>) {
+        for s in body {
+            match s {
+                Stmt::Module { body, .. } => module_variables(body, vars, readonly),
+                Stmt::VarDecl { kind, names } => {
+                    for n in names.iter().filter(|n| n.starts_with("@module$")) {
+                        vars.insert(n.clone(), (kind.clone(), 0));
+                    }
+                }
+                Stmt::ArrayDecl { kind, name, dims } if name.starts_with("@module$") => {
+                    vars.insert(name.clone(), (kind.clone(), dims.len()));
+                }
+                Stmt::InitializedDecl { kind, entities, attributes } => {
+                    for (name, _) in entities.iter().filter(|(n, _)| n.starts_with("@module$")) {
+                        vars.entry(name.clone()).or_insert_with(|| (kind.clone(), 0));
+                        if attributes.iter().any(|a| a == "parameter") {
+                            readonly.insert(name.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let types=crate::operators::ExpressionTypes::new(&p)?;
     let mut procedures = HashSet::new();
     collect(&p.body, &mut procedures);
+    let mut globals = HashMap::new();
+    let mut global_readonly = HashSet::new();
+    module_variables(&p.body, &mut globals, &mut global_readonly);
     scope(
         &mut p.body,
-        &HashMap::new(),
-        &HashSet::new(),
+        &globals,
+        &global_readonly,
         &procedures,
         false,
         &mut 0,
