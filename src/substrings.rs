@@ -634,8 +634,11 @@ fn dynamic_expression(e: &mut Expr, scope: &mut DynamicScope, output: &mut Vec<S
             let input_specifier = n.strip_prefix("@io_spec:").is_some_and(|key| matches!(key,
                 "file" | "status" | "action" | "access" | "form" | "position" | "blank" | "delim" | "pad"
                     | "decimal" | "round" | "sign" | "encoding" | "asynchronous"));
-            if input_specifier && args.len() == 1 && runtime_character(&args[0]) {
-                if let Some(cap) = capacity(&args[0], scope) {
+            // ADVANCE is YES or NO, trailing blanks aside: a value longer
+            // than its buffer is invalid before and after the copy.
+            let advance = matches!(n.as_str(), "@write_option:advance" | "@read_option:advance" | "@io_spec:advance");
+            if (input_specifier || advance) && args.len() == 1 && runtime_character(&args[0]) {
+                if let Some(cap) = capacity(&args[0], scope).or(advance.then_some(16)) {
                     *serial += 1;
                     let buffer = format!("@io_specifier_text_{serial}");
                     scope.characters.insert(buffer.clone(), cap);

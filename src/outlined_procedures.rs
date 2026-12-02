@@ -144,14 +144,23 @@ fn finals(p: &Program) -> Finals {
     f
 }
 
+/// None, after reporting why dummy `p` keeps `name` from being outlined.
+fn unsupported<T>(name: &str, p: &str, why: &str) -> Option<T> {
+    if std::env::var_os("RFORT_OUTLINE_REPORT").is_some() {
+        eprintln!("[outline why] {name}: dummy `{p}` {why}");
+    }
+    None
+}
+
 fn plan(name: &str, params: &[String], body: &[Stmt], finals: &Finals) -> Option<Vec<Dummy>> {
+    let no = |p: &str, why: &str| unsupported(name, p, why);
     let mut plan = vec![];
     let mut copied = 0;
     for p in params {
         let attributes = attributes(body, p);
         let has = |a: &str| attributes.iter().any(|x| x == a);
         if has("pointer") || has("value") {
-            return None;
+            return no(p, "is a POINTER or VALUE");
         }
         let (optional, allocatable, target) = (has("optional"), has("allocatable"), has("target"));
         let mut found = None;
@@ -161,11 +170,11 @@ fn plan(name: &str, params: &[String], body: &[Stmt], finals: &Finals) -> Option
                 Stmt::VarDecl { kind, names } if names.contains(p) => found = Some((Some(kind.clone()), None, vec![])),
                 Stmt::DerivedDecl { type_name, names, polymorphic, dims, .. } if names.contains(p) => {
                     if *polymorphic {
-                        return None;
+                        return no(p, "is polymorphic");
                     }
                     found = Some((None, Some(type_name.clone()), dims.clone()));
                 }
-                Stmt::InitializedDecl { entities, .. } if entities.iter().any(|(n, _)| n == p) => return None,
+                Stmt::InitializedDecl { entities, .. } if entities.iter().any(|(n, _)| n == p) => return no(p, "has an initialized declaration"),
                 _ => {}
             }
         }
@@ -178,22 +187,22 @@ fn plan(name: &str, params: &[String], body: &[Stmt], finals: &Finals) -> Option
         // The specialized subroutine diagnoses a definition of an INTENT(IN)
         // dummy, which the copy would not.
         if has("intent(in)") && modifies(body, p) {
-            return None;
+            return no(p, "is INTENT(IN) and defined");
         }
         if character && dims.is_empty() && io_control(body, p) {
-            return None;
+            return no(p, "is used in input/output control");
         }
         if !dims.is_empty() {
             // A pointer associated with a TARGET dummy during the call
             // stays associated with its actual, which a copy would break.
             if !assumed_shape(&dims) || character || target {
-                return None;
+                return no(p, if character { "is a CHARACTER array" } else if target { "is a TARGET array" } else { "is not assumed-shape" });
             }
         } else if !character {
             plan.push(Dummy::Passed);
             continue;
         } else if allocatable || target || matches!(kind, Some(TypeSpec::CharacterLength(_))) {
-            return None;
+            return no(p, "is an ALLOCATABLE, TARGET or declared-length CHARACTER scalar");
         }
         let global = format!("{MARK}{name}__{p}");
         let mut declaration = vec![];
@@ -217,7 +226,7 @@ fn plan(name: &str, params: &[String], body: &[Stmt], finals: &Finals) -> Option
                 declaration.push(Stmt::ArrayDecl { kind, name: global.clone(), dims: dims.clone() });
             }
             // Copies of finalizable records would be finalized.
-            (None, Some(type_name)) if finals.types.contains(&type_name.to_ascii_lowercase()) => return None,
+            (None, Some(type_name)) if finals.types.contains(&type_name.to_ascii_lowercase()) => return no(p, "is finalizable"),
             (None, Some(type_name)) => {
                 let mut attributes = vec!["allocatable".to_string()];
                 if target {
@@ -225,7 +234,7 @@ fn plan(name: &str, params: &[String], body: &[Stmt], finals: &Finals) -> Option
                 }
                 declaration.push(Stmt::DerivedDecl { type_name, names: vec![global.clone()], attributes, polymorphic: false, dims: dims.clone() });
             }
-            _ => return None,
+            _ => return no(p, "has an unsupported type"),
         }
         if optional {
             declaration.push(Stmt::VarDecl { kind: TypeSpec::Logical, names: vec![format!("{global}__present")] });
@@ -269,25 +278,31 @@ fn modifies(body: &[Stmt], p: &str) -> bool {
     any_statement(body, &mut |s| match s {
         Stmt::Assign { name, .. } | Stmt::AssignIndex { name, .. } => base(name) == p,
         Stmt::Read { args } => args.iter().any(|a| mentions(a, p)),
+        // The objects allocated, not their bounds.
         Stmt::CallSub { name, args } => matches!(name.as_str(), "@allocate" | "@deallocate" | "move_alloc")
-            && args.iter().any(|a| mentions(a, p)),
+            && args.iter().any(|a| matches!(a, Expr::Ident(n) | Expr::Call(n, _) | Expr::Section { name: n, .. } if base(n) == p)),
         _ => false,
     })
 }
 
-/// Whether `p` is an internal file, or an IOMSG variable, of an input/output
-/// statement: those require a CHARACTER variable of fixed length.
+/// Whether `p` is read into, an internal file, or a specifier other than
+/// ADVANCE of an input/output statement: those require a CHARACTER variable
+/// of fixed length, or a constant.
 fn io_control(body: &[Stmt], p: &str) -> bool {
     any_statement(body, &mut |s| match s {
         Stmt::Read { args } => args.iter().any(|a| mentions(a, p)),
         Stmt::CallSub { name, args } if name.starts_with('@') => {
-            let mut found = name.contains("write") && args.first().is_some_and(|a| mentions(a, p));
+            // Input into the dummy, or from it as an internal file.
+            let mut found = name.contains("read") && args.iter().any(|a| mentions(a, p));
+            found |= name.contains("write") && args.first().is_some_and(|a| mentions(a, p));
             found |= name == crate::initialized::MAY_DEFINE && args.iter().any(|a| mentions(a, p));
             for a in args {
                 let mut a = a.clone();
                 visit_expr(&mut a, &mut |e| {
                     if let Expr::Call(n, v) = e {
-                        found |= n.contains("iomsg") && v.iter().any(|v| mentions(v, p));
+                        let specifier = n.contains("iomsg") || n.starts_with("@io_spec:")
+                            || (n.contains("_option:") && !n.ends_with(":advance"));
+                        found |= specifier && v.iter().any(|v| mentions(v, p));
                     }
                 });
             }
@@ -295,6 +310,35 @@ fn io_control(body: &[Stmt], p: &str) -> bool {
         }
         _ => false,
     })
+}
+
+/// Automatic arrays whose bounds use the copies become ALLOCATABLE arrays
+/// allocated on entry: the bounds of an automatic array cannot use module
+/// ALLOCATABLE arrays. They are deallocated on return, as local
+/// ALLOCATABLE arrays are.
+fn allocate_automatic(body: &mut Vec<Stmt>, globals: &[&String]) {
+    let uses = |dims: &[Expr]| dims.iter().any(|d| globals.iter().any(|g| mentions(d, g)));
+    let end = body.iter().take_while(|s| specification(s)).count();
+    let mut allocations = vec![];
+    let mut out = vec![];
+    for (i, s) in std::mem::take(body).into_iter().enumerate() {
+        match s {
+            Stmt::ArrayDecl { kind, name, dims } if i < end && uses(&dims) => {
+                let bounds = dims.iter().map(|d| match d {
+                    Expr::Call(tag, a) if tag == "@declared_bounds" => Expr::Call("@heap_bounds".into(), a.clone()),
+                    _ => d.clone(),
+                }).collect();
+                allocations.push(call("@allocate", vec![Expr::Call(name.clone(), bounds)]));
+                out.push(Stmt::DummyIntent { name: name.clone(), intent: "allocatable".into() });
+                out.push(Stmt::ArrayDecl { kind, name, dims: vec![id("@deferred_extent"); dims.len()] });
+            }
+            s => out.push(s),
+        }
+        if i + 1 == end {
+            out.append(&mut allocations);
+        }
+    }
+    *body = out;
 }
 
 /// The number of statements of `body`, at any depth.
@@ -714,7 +758,11 @@ fn outline(module_name: &str, module: &mut Vec<Stmt>, graph: &HashMap<String, Ha
             // Copies of dummies are module storage, which DO CONCURRENT
             // cannot write in parallel.
             Some("do concurrent")
-        } else if !all && statements(body) * sites.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) < SMALL {
+        } else if !sites.contains_key(&name.to_ascii_lowercase()) {
+            // A subroutine that is never called is never specialized, so
+            // its statements are not compiled; an outlined body would be.
+            Some("not called")
+        } else if !all && statements(body) * sites[&name.to_ascii_lowercase()] < SMALL {
             Some("small")
         } else if body.iter().any(|s| matches!(s, Stmt::CallSub { name, .. } if name == "@entry")) {
             Some("ENTRY")
@@ -784,6 +832,11 @@ fn outline(module_name: &str, module: &mut Vec<Stmt>, graph: &HashMap<String, Ha
                 crate::block_scopes::rename(&mut inner, p, global);
             }
         }
+        let globals_used: Vec<&String> = plan.iter().filter_map(|d| match d {
+            Dummy::Copied { global, .. } => Some(global),
+            Dummy::Passed => None,
+        }).collect();
+        allocate_automatic(&mut inner, &globals_used);
         // A recursive call would overwrite the copies of the active call.
         let active = format!("{outlined}__active");
         globals.push(Stmt::InitializedDecl { kind: TypeSpec::Logical, attributes: vec![], entities: vec![(active.clone(), Some(Expr::Logical(false)))] });

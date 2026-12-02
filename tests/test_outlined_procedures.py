@@ -352,6 +352,105 @@ end
 PARTLY_DEFINED_OUTPUT = ' 1.0 2.0\n'
 
 
+ADVANCE_FUNCTION = '''module m8
+implicit none
+contains
+elemental function default_character(def,opt) result(yy)
+character (len=*), intent(in)           :: def
+character (len=*), intent(in), optional :: opt
+character (len=len(def))                :: yy
+if (present(opt)) then
+   yy = opt
+else
+   yy = def
+end if
+end function default_character
+subroutine write_format(format_str,iunit,advance)
+character (len=*), intent(in), optional :: format_str
+integer          , intent(in), optional :: iunit
+character (len=*), intent(in), optional :: advance
+integer                                 :: iu
+if (.not. present(format_str)) return
+if (present(iunit)) then
+   iu = iunit
+else
+   iu = 6
+end if
+if (format_str /= "") write (iu,format_str,advance=default_character("yes",advance))
+end subroutine write_format
+end module m8
+use m8
+call write_format("('a')", advance="no")
+call write_format("('b')")
+call write_format("('c')", 6, "yes")
+end
+'''
+
+ADVANCE_FUNCTION_OUTPUT = 'ab\nc\n'
+
+
+AUTOMATIC_ARRAYS = '''module m9
+implicit none
+contains
+subroutine change_pos(ivec,ipos)
+integer, intent(in)               :: ivec(:)
+integer, intent(out), allocatable :: ipos(:)
+integer                           :: i,jpos(size(ivec)),n,m
+real :: e(1-size(ivec):2)
+n = size(ivec)
+if (n < 1) then
+   allocate (ipos(0))
+   return
+end if
+e = 1.5
+jpos(1) = 1
+m = 1
+do i=2,n
+   if (ivec(i) /= ivec(i-1)) then
+       m = m + 1
+       jpos(m) = i
+   end if
+end do
+ipos = jpos(:m)
+print *, lbound(e), ubound(e), sum(e)
+end subroutine change_pos
+end module m9
+use m9
+integer, allocatable :: p(:)
+call change_pos([1,1,2,2,3], p)
+print *, p
+call change_pos([4,5,5], p)
+print *, p
+call change_pos([integer::], p)
+print *, size(p)
+end
+'''
+
+AUTOMATIC_ARRAYS_OUTPUT = ' -4 2 10.5\n 1 3 5\n -2 2 7.5\n 1 2\n 0\n'
+
+
+READ_INTO_DUMMY = '''module m10
+contains
+subroutine get_text_int(in_unit,text,ii)
+integer          , intent(in)  :: in_unit
+character (len=*), intent(out) :: text
+integer          , intent(out) :: ii
+read (in_unit,"(a)") text
+read (text,*) ii
+end subroutine get_text_int
+end module
+use m10
+character(len=8) :: t
+integer :: i
+open(10, status='scratch'); write(10,'(a)') '42'; rewind(10)
+call get_text_int(10, t, i)
+print *, t, i
+end
+'''
+
+READ_INTO_DUMMY_OUTPUT = ' 42       42\n'
+
+
 def setUpModule():
     # The programs here are small, which would not be outlined otherwise.
     os.environ['RFORT_OUTLINE_ALL'] = '1'
@@ -414,6 +513,19 @@ class OutlinedProcedures(unittest.TestCase):
     def test_actual_with_elements_never_set_is_copied_unchecked(self):
         self.check(PARTLY_DEFINED, PARTLY_DEFINED_OUTPUT)
         self.assertEqual(decisions(PARTLY_DEFINED).get('fill'), 'outlined')
+
+    def test_advance_from_a_function_of_a_copied_dummy(self):
+        self.check(ADVANCE_FUNCTION, ADVANCE_FUNCTION_OUTPUT)
+        self.assertEqual(decisions(ADVANCE_FUNCTION).get('write_format'), 'outlined')
+
+    def test_automatic_arrays_sized_by_copied_dummies(self):
+        self.check(AUTOMATIC_ARRAYS, AUTOMATIC_ARRAYS_OUTPUT)
+        self.assertEqual(decisions(AUTOMATIC_ARRAYS).get('change_pos'), 'outlined')
+
+    def test_character_dummy_read_into_is_not_copied(self):
+        # Formatted READ needs a CHARACTER variable of fixed length.
+        self.check(READ_INTO_DUMMY, READ_INTO_DUMMY_OUTPUT)
+        self.assertEqual(decisions(READ_INTO_DUMMY).get('get_text_int'), 'dummies not supported')
 
 if __name__ == '__main__':
     unittest.main()
